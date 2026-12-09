@@ -2,7 +2,7 @@
 
 **The Last-Mile Healthcare Crisis: Preventing Essential Medicine Stockouts Before They Happen**
 
-[![CI](https://github.com/Tejak-24/medsupply/actions/workflows/ci.yml/badge.svg)](https://github.com/Tejak-24/medsupply-ai//actions/workflows/ci.yml)
+[![CI](https://github.com/OTHER-USERNAME/medsupply-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/OTHER-USERNAME/medsupply-ai/actions/workflows/ci.yml)
 
 MedSupply is a decision-support assistant for a network of healthcare facilities. It forecasts demand and computes the **probability** that each medicine runs out at each facility. It also finds stock that will expire unused, and an optimizer moves that stock to where it is needed without pushing any donor below its safety reserve. Whatever transfers cannot cover becomes a procurement plan.
 
