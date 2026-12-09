@@ -3,20 +3,31 @@ import { Activity, Clock, FlaskConical } from 'lucide-react'
 import { inr, num, pct, useApi, withContext } from '../api'
 import ForecastAccuracy from '../components/ForecastAccuracy'
 import SeriesDetail from '../components/SeriesDetail'
+import type { Tone } from '../components/ui'
 import { Badge, Card, DataState, Provenance, RiskPill, Segmented, Table } from '../components/ui'
-import { pagePropTypes } from '../propShapes'
+import type { EvaluationData, ExpiryData, PageProps, RiskData, RiskRow } from '../types'
 
-export default function Risk({ refreshKey, facility }) {
-  const [horizon, setHorizon] = useState(7)
-  const [q, setQ] = useState('')
-  const [sel, setSel] = useState(null)
-  const risk = useApi(withContext(`/api/risk?horizon=${horizon}`, facility), [refreshKey])
-  const exp = useApi(withContext('/api/expiry', facility), [refreshKey])
-  const ev = useApi('/api/forecast-evaluation')
-  const rows = (risk.data?.rows || []).filter((r) =>
-    `${r.facility} ${r.medicine}`.toLowerCase().includes(q.toLowerCase()),
+type Horizon = RiskData['horizon']
+const HORIZONS: readonly Horizon[] = [7, 14, 30]
+const CONFIDENCE_TONE: Record<NonNullable<RiskRow['confidence']>, Tone> = { HIGH: 'ok', MEDIUM: 'info', LOW: 'muted' }
+
+/** The stockout probability of a row at the chosen horizon. */
+const probabilityAt = (row: RiskRow, horizon: Horizon): number =>
+  horizon === 7 ? row.p_stockout_7 : horizon === 14 ? row.p_stockout_14 : (row.p_stockout_30 ?? 0)
+
+export default function Risk({ refreshKey, facility }: PageProps) {
+  const [horizon, setHorizon] = useState<Horizon>(7)
+  const [query, setQuery] = useState('')
+  const [chosen, setChosen] = useState<{ facilityId: number; medicineId: number } | null>(null)
+  const risk = useApi<RiskData>(withContext(`/api/risk?horizon=${horizon}`, facility), refreshKey)
+  const expiry = useApi<ExpiryData>(withContext('/api/expiry', facility), refreshKey)
+  const backtest = useApi<EvaluationData>('/api/forecast-evaluation')
+  const rows = (risk.data?.rows ?? []).filter((row) =>
+    `${row.facility} ${row.medicine}`.toLowerCase().includes(query.toLowerCase()),
   )
-  const selected = rows.find((r) => sel && r.facility_id === sel.f && r.medicine_id === sel.m) || rows[0]
+  const selected =
+    rows.find((row) => row.facility_id === chosen?.facilityId && row.medicine_id === chosen.medicineId) ?? rows[0]
+  const evaluation = backtest.data
   return (
     <>
       <div className="page-head">
@@ -38,7 +49,7 @@ export default function Risk({ refreshKey, facility }) {
               label="Prediction horizon"
               value={horizon}
               onChange={setHorizon}
-              options={[7, 14, 30].map((h) => ({ value: h, label: `${h} days` }))}
+              options={HORIZONS.map((days) => ({ value: days, label: `${days} days` }))}
             />
           }
         >
@@ -50,8 +61,10 @@ export default function Risk({ refreshKey, facility }) {
             className="search"
             type="search"
             placeholder="e.g. Amoxicillin or Kalpi"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value)
+            }}
           />
           <p className="sr-only" aria-live="polite">
             {rows.length} rows shown
@@ -79,35 +92,34 @@ export default function Risk({ refreshKey, facility }) {
                   'Details',
                 ]}
               >
-                {rows.slice(0, 60).map((r) => {
-                  const isSel =
-                    selected && selected.facility_id === r.facility_id && selected.medicine_id === r.medicine_id
+                {rows.slice(0, 60).map((row) => {
+                  const isChosen = selected?.facility_id === row.facility_id && selected.medicine_id === row.medicine_id
                   return (
-                    <tr key={`${r.facility_id}-${r.medicine_id}`} className={isSel ? 'sel' : ''}>
-                      <td>{r.facility}</td>
-                      <td>{r.medicine}</td>
-                      <td>{num(r.usable_stock)}</td>
-                      <td>{num(r.mean_daily_demand, 1)}</td>
-                      <td>{num(r.days_of_stock, 1)}</td>
+                    <tr key={`${row.facility_id}-${row.medicine_id}`} className={isChosen ? 'sel' : ''}>
+                      <td>{row.facility}</td>
+                      <td>{row.medicine}</td>
+                      <td>{num(row.usable_stock)}</td>
+                      <td>{num(row.mean_daily_demand, 1)}</td>
+                      <td>{num(row.days_of_stock, 1)}</td>
                       <td>
-                        <RiskPill p={r[`p_stockout_${horizon}`]} />
+                        <RiskPill probability={probabilityAt(row, horizon)} />
                       </td>
                       <td>
-                        <Badge tone={r.confidence === 'HIGH' ? 'ok' : r.confidence === 'MEDIUM' ? 'info' : 'muted'}>
-                          {r.confidence}
-                        </Badge>
+                        <Badge tone={CONFIDENCE_TONE[row.confidence ?? 'LOW']}>{row.confidence}</Badge>
                       </td>
                       <td>
-                        {r.anomaly && <Badge tone="critical">Spike</Badge>}{' '}
-                        {r.projected_waste_units > 0 && <Badge tone="warning">Expiry</Badge>}
+                        {row.anomaly && <Badge tone="critical">Spike</Badge>}{' '}
+                        {(row.projected_waste_units ?? 0) > 0 && <Badge tone="warning">Expiry</Badge>}
                       </td>
                       <td>
                         <button
                           type="button"
                           className="btn small"
-                          aria-pressed={isSel}
-                          aria-label={`Details for ${r.medicine} at ${r.facility}`}
-                          onClick={() => setSel({ f: r.facility_id, m: r.medicine_id })}
+                          aria-pressed={isChosen}
+                          aria-label={`Details for ${row.medicine} at ${row.facility}`}
+                          onClick={() => {
+                            setChosen({ facilityId: row.facility_id, medicineId: row.medicine_id })
+                          }}
                         >
                           Details
                         </button>
@@ -126,18 +138,18 @@ export default function Risk({ refreshKey, facility }) {
           title="Batches at risk of expiring unused (first-expiry-first-out projection)"
           icon={Clock}
           action={
-            exp.data && (
+            expiry.data && (
               <span className="muted small">
-                Total projected waste {num(exp.data.total_waste_units)} units · {inr(exp.data.total_waste_value)}
+                Total projected waste {num(expiry.data.total_waste_units)} units · {inr(expiry.data.total_waste_value)}
               </span>
             )
           }
         >
           <DataState
-            loading={exp.loading}
-            error={exp.error}
-            reload={exp.reload}
-            empty={!exp.data?.rows?.length}
+            loading={expiry.loading}
+            error={expiry.error}
+            reload={expiry.reload}
+            empty={!expiry.data?.rows.length}
             emptyText="No batches expire within 180 days for this view."
           >
             <div className="scroll short" tabIndex={0} role="region" aria-label="Expiring batches table, scrollable">
@@ -146,20 +158,20 @@ export default function Risk({ refreshKey, facility }) {
                 wrap={false}
                 columns={['Facility', 'Medicine', 'Batch', 'Qty', 'Expires', 'Will be used', 'Projected waste']}
               >
-                {exp.data?.rows.map((b) => (
-                  <tr key={b.batch_id} className={b.projected_waste > 0 ? 'warn-row' : ''}>
-                    <td>{b.facility}</td>
-                    <td>{b.medicine}</td>
-                    <td>{b.batch_no}</td>
-                    <td>{num(b.quantity)}</td>
+                {expiry.data?.rows.map((batch) => (
+                  <tr key={batch.batch_id} className={batch.projected_waste > 0 ? 'warn-row' : ''}>
+                    <td>{batch.facility}</td>
+                    <td>{batch.medicine}</td>
+                    <td>{batch.batch_no}</td>
+                    <td>{num(batch.quantity)}</td>
                     <td>
-                      {b.expiry_date} ({b.days_to_expiry} days)
+                      {batch.expiry_date} ({batch.days_to_expiry} days)
                     </td>
-                    <td>{num(b.projected_use)}</td>
+                    <td>{num(batch.projected_use)}</td>
                     <td>
-                      {b.projected_waste > 0 ? (
+                      {batch.projected_waste > 0 ? (
                         <strong className="warn">
-                          {num(b.projected_waste)} · {inr(b.waste_value)}
+                          {num(batch.projected_waste)} · {inr(batch.waste_value)}
                         </strong>
                       ) : (
                         'None'
@@ -172,29 +184,29 @@ export default function Risk({ refreshKey, facility }) {
           </DataState>
         </Card>
         <Card title="Forecast method evaluation (backtest)" icon={FlaskConical}>
-          <DataState loading={ev.loading} error={ev.error} reload={ev.reload}>
-            {ev.data && (
+          <DataState loading={backtest.loading} error={backtest.error} reload={backtest.reload}>
+            {evaluation && (
               <>
                 <Table
                   caption="Backtest error by forecasting method; the starred method is used"
                   columns={['Method', 'MAE', 'WAPE', 'MASE']}
                 >
-                  {ev.data.methods.map((m) => (
-                    <tr key={m.method} className={m.method === ev.data.champion ? 'sel' : ''}>
+                  {evaluation.methods.map((score) => (
+                    <tr key={score.method} className={score.method === evaluation.champion ? 'sel' : ''}>
                       <th scope="row">
-                        {m.method}
-                        {m.method === ev.data.champion && <span aria-label=" (used by the pipeline)"> ★</span>}
+                        {score.method}
+                        {score.method === evaluation.champion && <span aria-label=" (used by the pipeline)"> ★</span>}
                       </th>
-                      <td>{m.mae}</td>
-                      <td>{pct(m.wape)}</td>
-                      <td>{m.mase}</td>
+                      <td>{score.mae}</td>
+                      <td>{pct(score.wape)}</td>
+                      <td>{score.mase}</td>
                     </tr>
                   ))}
                 </Table>
-                {ev.data.accuracy && <ForecastAccuracy accuracy={ev.data.accuracy} />}
+                <ForecastAccuracy accuracy={evaluation.accuracy} />
                 <p className="muted small">
-                  Rolling origin: {ev.data.origins} weekly cut-offs × {ev.data.horizon_days}-day horizon over{' '}
-                  {ev.data.series} series. {ev.data.note}
+                  Rolling origin: {evaluation.origins} weekly cut-offs × {evaluation.horizon_days}-day horizon over{' '}
+                  {evaluation.series} series. {evaluation.note}
                 </p>
               </>
             )}
@@ -204,5 +216,3 @@ export default function Risk({ refreshKey, facility }) {
     </>
   )
 }
-
-Risk.propTypes = pagePropTypes

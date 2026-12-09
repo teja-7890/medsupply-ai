@@ -8,7 +8,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         // Split third-party code into separately cacheable chunks so app updates do not re-download libraries.
-        manualChunks(id) {
+        manualChunks(id: string): string | undefined {
           if (!id.includes('node_modules')) return undefined
           if (id.includes('lucide-react')) return 'icons'
           if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return 'react'
@@ -19,7 +19,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
-    setupFiles: ['./src/test/setup.js'],
+    setupFiles: ['./src/test/setup.ts'],
     css: false,
   },
 })

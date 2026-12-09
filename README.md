@@ -89,10 +89,10 @@ The brief describes Facility A running out of Medicine X in four days while Faci
 
 ```mermaid
 flowchart LR
-  UI["React frontend<br/>6 pages, role selector"] -- "REST / JSON<br/>?facility=context" --> API["FastAPI routers<br/>app/api/"]
+  UI["React + TypeScript frontend<br/>6 pages, role selector"] -- "REST / JSON<br/>?facility=context" --> API["FastAPI routers<br/>app/api/"]
   API --> SEC["security.py · schemas.py · auth.py<br/>headers, validation, token, rate limit"]
   API --> ST["AppState<br/>dataset, decisions, audit"]
-  ST --> P["pipeline.run()"]
+  ST --> P["pipeline.run()<br/>scenario → risk → planning"]
   subgraph Engines["Engines (pure functions)"]
     F["forecast.py<br/>backtest + champion"] --> MC["montecarlo.py<br/>1,000 paths, FEFO"]
     MC --> E["expiry.py<br/>FEFO waste"]
@@ -108,13 +108,13 @@ flowchart LR
 
 | Path | Responsibility |
 | --- | --- |
-| `backend/app/engines/` | Forecasting, Monte Carlo, expiry, optimization, procurement, explanations, briefing, simulator: pure functions over pandas DataFrames |
-| `backend/app/api/` | Routers (`routes_data.py` read-only, `routes_actions.py` state-changing), user context, auth, serialisation, CSV export |
+| `backend/app/engines/` | Forecasting, Monte Carlo, expiry, optimization, procurement, explanations, briefing, simulator: pure functions over pandas DataFrames. One run is orchestrated by `pipeline.py` from `scenario.py`, `run_context.py`, `risk.py` and `planning.py` |
+| `backend/app/api/` | Routers (`routes_data.py` read-only, `routes_exports.py` CSV, `routes_actions.py` state-changing), user context, auth, serialisation |
 | `backend/app/schemas.py`, `security.py`, `config.py` | Request validation, HTTP hardening, environment configuration |
 | `backend/app/state.py`, `data/generator.py` | In-memory state and audit trail; deterministic synthetic data |
-| `frontend/src/pages/`, `components/` | Six pages; reusable accessible components (`ui.jsx`), briefing, map, recommendation card, series detail, forecast accuracy and simulation results |
-| `frontend/src/propShapes.js`, `chartTheme.js` | Prop types shared across components (mirroring the API payloads), and one chart theme for every chart |
-| `backend/tests/`, `frontend/src/test/` | 44 backend tests and 24 frontend tests |
+| `frontend/src/pages/`, `components/` | Six pages; reusable accessible components (`ui.tsx`), briefing, map, recommendation card, series detail, forecast accuracy and simulation results, all in strict TypeScript |
+| `frontend/src/types.ts`, `chartTheme.ts` | Types of every API payload (mirroring the FastAPI responses), and one chart theme for every chart |
+| `backend/tests/`, `frontend/src/test/` | 51 backend tests and 26 frontend tests |
 
 Design rules:
 
@@ -129,20 +129,20 @@ Design rules:
 | **Smart, dynamic assistant** | A daily briefing ranks the next actions. Recommendations update live after every decision. The crisis simulator reruns the whole analysis on demand. |
 | **Logical decision making based on user context** | The `facility` context changes what is shown, how each action is worded, and what the user may approve. Each decision comes from explicit rules: reserves, expiry, cold chain, service levels and lead times. |
 | **Practical, real-world usability** | <ul><li>One-click approve/reject with an audit trail.</li><li>CSV exports for the procurement office and for dispatch.</li><li>Works on phones (responsive layout).</li><li>Offline-capable map.</li><li>Plain-language explanations.</li></ul> |
-| **Clean, maintainable code** | Small modules with one job each and pure engine functions. Lint enforces docstrings and type hints on every function and complexity of at most 10. `ruff` and ESLint run with zero warnings, plus Prettier formatting, and CI runs on every push. |
+| **Clean, maintainable code** | Small modules with one job each and pure engine functions. The backend passes `mypy --strict`; the frontend is strict TypeScript with typed API payloads. Lint enforces docstrings on every function and complexity of at most 10. `ruff` and typescript-eslint (strict, type-checked) run with zero warnings, plus Prettier formatting, and CI runs on every push. |
 
 | Evaluation focus area | Where to look |
 | --- | --- |
-| Code quality | [Testing and code quality](#testing-and-code-quality), `backend/pyproject.toml`, `frontend/eslint.config.js`, `.editorconfig` |
-| Security | [Security](#security), [`SECURITY.md`](SECURITY.md), `backend/app/security.py`, `schemas.py`, `api/auth.py` |
+| Code quality | [Testing and code quality](#testing-and-code-quality), `backend/pyproject.toml` (ruff, mypy), `frontend/tsconfig.json`, `frontend/eslint.config.js`, `.editorconfig` |
+| Security | [Security](#security), [`SECURITY.md`](SECURITY.md), `backend/app/security.py`, `schemas.py`, `api/auth.py`, `backend/requirements.txt` (hash-locked), `Dockerfile` |
 | Efficiency | [Efficiency](#efficiency) |
 | Testing | `backend/tests/`, `frontend/src/test/`, `.github/workflows/ci.yml` |
-| Accessibility | [Accessibility](#accessibility), `frontend/src/components/ui.jsx`, `frontend/src/test/` |
+| Accessibility | [Accessibility](#accessibility), `frontend/src/components/ui.tsx`, `frontend/src/test/` |
 | Problem statement alignment | [Core features](#core-features--where-they-live) and [the brief's example](#the-briefs-example-handled-end-to-end) |
 
 ## Run it
 
-You need Python 3.10+ and Node 20.19+.
+You need Python 3.12+ and Node 20.19+.
 
 **Backend** (terminal 1)
 
@@ -150,7 +150,7 @@ You need Python 3.10+ and Node 20.19+.
 cd backend
 python -m venv .venv
 # Windows: .venv\Scripts\activate      macOS/Linux: source .venv/bin/activate
-pip install -r requirements-dev.txt
+pip install --require-hashes -r requirements-dev.txt   # exact, hash-checked versions
 uvicorn app.main:app --reload --port 8000
 ```
 
@@ -170,7 +170,7 @@ Open http://localhost:5173. The data is generated in memory at startup (seed 42,
 gcloud run deploy medsupply --source . --region asia-south1 --allow-unauthenticated --memory 1Gi
 ```
 
-The `Dockerfile` builds the frontend with Node, then serves it from FastAPI on the platform's `$PORT` as an unprivileged user. The same image deploys on Render (New → Web Service → Docker).
+The `Dockerfile` builds the frontend with Node, then serves it from FastAPI on the platform's `$PORT` as an unprivileged user. Base images are pinned to exact releases, Python packages are installed from the hash-locked `requirements.txt`, and a `HEALTHCHECK` probes `/api/health`. The same image deploys on Render (New → Web Service → Docker).
 
 **Configuration** (all optional; see [`SECURITY.md`](SECURITY.md) for production values):
 
@@ -181,15 +181,17 @@ The `Dockerfile` builds the frontend with Node, then serves it from FastAPI on t
 | `ALLOWED_ORIGINS` | local dev ports | CORS allow-list |
 | `RATE_LIMIT_PER_MINUTE` | `30` | Per-client limit on write endpoints |
 | `MAX_BODY_BYTES` | `16384` | Larger request bodies get HTTP 413 |
+| `TRUSTED_PROXY_HOPS` | `0` (`1` in the Docker image) | How many reverse proxies may report the client address in `X-Forwarded-For`; entries a client adds itself are ignored |
 
 ## Testing and code quality
 
 ```bash
-cd backend  && ruff check app tests && ruff format --check app tests && python -m pytest --cov=app
-cd frontend && npm run lint && npm run format:check && npm test && npm run build
+cd backend  && ruff check app tests && ruff format --check app tests && mypy && python -m pytest --cov=app
+cd backend  && pip-audit -r requirements.txt --require-hashes --disable-pip
+cd frontend && npm run typecheck && npm run lint && npm run format:check && npm test && npm run build
 ```
 
-**Backend: 44 pytest tests, 95% line and branch coverage.** CI fails below 90%.
+**Backend: 51 pytest tests, 95% line and branch coverage.** CI fails below 90%.
 
 - *Engines:*
   - forecast accuracy against the noise floor, interval coverage and probability calibration
@@ -202,17 +204,18 @@ cd frontend && npm run lint && npm run format:check && npm test && npm run build
   - the no-stock Monte Carlo path
 - *API:*
   - provenance on every response, and every endpoint responding
-  - security headers, including a strict CSP and HSTS
+  - security headers, including a strict CSP and HSTS, and the API docs page's hash-based CSP exception
   - 7 kinds of invalid scenario input, unknown facility codes, and query and decision validation
   - token authentication, oversize bodies, rate limiting (including its bounded memory), path traversal and safe page serving
+  - client addresses that cannot be spoofed with a forged `X-Forwarded-For` header
   - CSV export and formula-injection neutralisation
   - the role-aware briefing, context scoping, and facility-level authorisation, including the actor recorded in the audit trail
 
-**Frontend: 24 Vitest + Testing Library tests.**
+**Frontend: 26 Vitest + Testing Library tests.**
 
 - helpers and API error handling
 - every shared component's behaviour, plus the series detail, forecast-accuracy and simulation-result panels
-- prop types: any component given data of the wrong shape fails the test run
+- the scenario form: each control becomes exactly the transform the API validates
 - approve/reject requests that carry the user context, and the confirmation banner that stays visible after a decision
 - the app shell: skip link, landmarks, navigation, page titles and the role switch
 - **automated axe-core accessibility checks** on each component and on the full overview
@@ -224,10 +227,13 @@ cd frontend && npm run lint && npm run format:check && npm test && npm run build
   - **flake8-bandit security rules**
   - **docstrings on every public module, class and function** (Google convention)
   - **type annotations on every function**
-  - **cyclomatic complexity of at most 10 per function**. The optimizer, data generator, simulator and Monte Carlo were split into small, typed helpers, and regression checks confirmed identical numeric results.
-- ESLint runs the React, hooks and **jsx-a11y strict** rule sets with zero warnings allowed, plus Prettier. **Every component declares its props** (`react/prop-types`). Shared shapes live in `propShapes.js`, and the checks are stripped from production builds.
+  - **cyclomatic complexity of at most 10 per function**. The optimizer, data generator, simulator, Monte Carlo and pipeline were split into small, typed modules, and regression checks confirmed byte-identical results.
+- **`mypy --strict`** type-checks the whole backend with zero errors (pandas, which ships no type information, is the only untyped library).
+- The frontend is **strict TypeScript** (`strict`, `noUncheckedIndexedAccess`, no unused code). Every API payload has a type in `types.ts`, and `npm run build` refuses to build if type-checking fails.
+- ESLint runs **typescript-eslint's strict type-checked** rules plus the React, hooks and **jsx-a11y strict** rule sets, with zero warnings allowed, and Prettier formats everything.
+- **Descriptive names throughout:** single-letter variable names are gone (ESLint `id-length` enforces this in the frontend; only `x`/`y` map coordinates are allowed), and every backend function is under 55 lines including its docstring. A readability pass renamed every abbreviation in the engines (`fac` → `facilities`, `ds` → `dataset`, and so on), and regression checks again confirmed byte-identical engine and API output.
 
-**CI:** `.github/workflows/ci.yml` runs lint, format, tests with coverage, `npm audit`, and the production build on every push.
+**CI:** `.github/workflows/ci.yml` runs, on every push: lint, format, `mypy --strict` and `tsc`, tests with coverage, `pip-audit` and `npm audit`, and the production build.
 
 ## Security
 
@@ -248,14 +254,17 @@ Full details are in [`SECURITY.md`](SECURITY.md).
   - a Content-Security-Policy with `default-src 'self'`, no inline scripts or styles, and `frame-ancestors 'none'`
   - HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` and `Permissions-Policy`
   - CORP/COOP, and `Cache-Control: no-store` on API responses
+  - the interactive API docs (`/docs`) get their own policy: only Swagger UI's CDN and the SHA-256 hash of its single inline script, never `'unsafe-inline'`
 - **CORS** is limited to `ALLOWED_ORIGINS`; production is same-origin.
 - **No path traversal:** the page route resolves every path and refuses anything outside the built frontend folder.
 - **Safe exports:** CSV cells that a spreadsheet would run as formulas are neutralised (CWE-1236).
 - **No information leaks:** clients get a generic error message, and details are logged server-side only. The server header is hidden.
 - **Supply chain and runtime:**
-  - The container runs as an unprivileged user.
-  - Dependencies are version-bounded.
-  - `npm audit` reports 0 known vulnerabilities.
+  - The container runs as an unprivileged user, from base images pinned to exact releases.
+  - Python dependencies, including transitive ones, are locked to exact versions with SHA-256 hashes and installed with `--require-hashes`.
+  - `pip-audit` and `npm audit` run in CI and report 0 known vulnerabilities.
+  - Frontend packages are installed with lifecycle scripts disabled in the image build.
+  - The rate limiter identifies clients only by addresses our own proxy reports, so a forged `X-Forwarded-For` header cannot bypass it.
   - No secrets are needed or stored.
 
 ## Accessibility

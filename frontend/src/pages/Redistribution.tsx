@@ -3,13 +3,13 @@ import { inr, num, useApi, withContext } from '../api'
 import FacilityMap from '../components/FacilityMap'
 import RecommendationCard from '../components/RecommendationCard'
 import { Card, DataState, Provenance, Table } from '../components/ui'
-import { pagePropTypes } from '../propShapes'
+import type { OverviewData, PageProps, Recommendation, RedistributionData } from '../types'
 
-export default function Redistribution({ refreshKey, onChange, facility }) {
-  const recs = useApi(withContext('/api/recommendations', facility), [refreshKey])
-  const red = useApi('/api/redistribution', [refreshKey])
-  const ov = useApi('/api/overview', [refreshKey])
-  const transfers = (recs.data?.rows || []).filter((r) => r.type === 'TRANSFER')
+export default function Redistribution({ refreshKey, onChange, facility }: PageProps) {
+  const recs = useApi<{ rows: Recommendation[] }>(withContext('/api/recommendations', facility), refreshKey)
+  const plan = useApi<RedistributionData>('/api/redistribution', refreshKey)
+  const overview = useApi<OverviewData>('/api/overview', refreshKey)
+  const transfers = (recs.data?.rows ?? []).filter((rec) => rec.type === 'TRANSFER')
   return (
     <>
       <div className="page-head">
@@ -32,15 +32,21 @@ export default function Redistribution({ refreshKey, onChange, facility }) {
             empty={!transfers.length}
             emptyText="No transfer is needed for this view: every at-risk facility is covered, or no donor can release stock safely."
           >
-            {transfers.map((r) => (
-              <RecommendationCard key={r.id} rec={r} onDecided={onChange} facility={facility} />
+            {transfers.map((rec) => (
+              <RecommendationCard key={rec.id} rec={rec} onDecided={onChange} facility={facility} />
             ))}
           </DataState>
         </section>
         <div>
           <Card title="Proposed transfers on the network" icon={ArrowRightLeft}>
-            <DataState loading={ov.loading} error={ov.error} reload={ov.reload}>
-              {ov.data && <FacilityMap facilities={ov.data.facilities} routes={ov.data.routes_proposed} height={280} />}
+            <DataState loading={overview.loading} error={overview.error} reload={overview.reload}>
+              {overview.data && (
+                <FacilityMap
+                  facilities={overview.data.facilities}
+                  routes={overview.data.routes_proposed}
+                  height={280}
+                />
+              )}
             </DataState>
           </Card>
           <Card
@@ -53,40 +59,41 @@ export default function Redistribution({ refreshKey, onChange, facility }) {
             }
           >
             <DataState
-              loading={red.loading}
-              error={red.error}
-              reload={red.reload}
-              empty={!red.data?.transfers?.length}
+              loading={plan.loading}
+              error={plan.error}
+              reload={plan.reload}
+              empty={!plan.data?.transfers.length}
               emptyText="The optimizer proposes no transfers right now."
             >
               <Table
                 caption="Transfer plan with stock before and after"
                 columns={['From → To', 'Medicine', 'Qty', 'Donor after', 'Recipient after', 'Cost']}
               >
-                {red.data?.transfers.map((t) => (
-                  <tr key={t.id}>
+                {plan.data?.transfers.map((transfer) => (
+                  <tr key={transfer.id}>
                     <td>
-                      {t.from_name} → {t.to_name}
+                      {transfer.from_name} → {transfer.to_name}
                     </td>
-                    <td>{t.medicine.split(' ').slice(0, 2).join(' ')}</td>
-                    <td>{num(t.quantity)}</td>
+                    <td>{transfer.medicine.split(' ').slice(0, 2).join(' ')}</td>
+                    <td>{num(transfer.quantity)}</td>
                     <td>
-                      {num(t.donor_stock_after)} <span className="muted small">(reserve {num(t.donor_reserve)})</span>
+                      {num(transfer.donor_stock_after)}{' '}
+                      <span className="muted small">(reserve {num(transfer.donor_reserve)})</span>
                     </td>
                     <td>
-                      {num(t.recipient_stock_before)} → {num(t.recipient_stock_after)}
+                      {num(transfer.recipient_stock_before)} → {num(transfer.recipient_stock_after)}
                     </td>
-                    <td>{inr(t.cost)}</td>
+                    <td>{inr(transfer.cost)}</td>
                   </tr>
                 ))}
               </Table>
               <p className="muted small">
-                <Info size={12} aria-hidden="true" /> {red.data?.solver}. Unmet need goes to procurement:{' '}
-                {red.data?.unmet?.length
-                  ? red.data.unmet
+                <Info size={12} aria-hidden="true" /> {plan.data?.solver}. Unmet need goes to procurement:{' '}
+                {plan.data?.unmet.length
+                  ? plan.data.unmet
                       .map(
-                        (u) =>
-                          `${u.medicine.split(' ')[0]} at ${u.facility} (${u.units} units, ${u.reason.replace('_', ' ')})`,
+                        (need) =>
+                          `${need.medicine.split(' ')[0]} at ${need.facility} (${need.units} units, ${need.reason.replace('_', ' ')})`,
                       )
                       .join('; ')
                   : 'none'}
@@ -99,5 +106,3 @@ export default function Redistribution({ refreshKey, onChange, facility }) {
     </>
   )
 }
-
-Redistribution.propTypes = pagePropTypes

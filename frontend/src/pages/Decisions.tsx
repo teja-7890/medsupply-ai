@@ -2,25 +2,33 @@ import { useState } from 'react'
 import { History, RotateCcw } from 'lucide-react'
 import { api, useApi, withContext } from '../api'
 import RecommendationCard from '../components/RecommendationCard'
+import type { Tone } from '../components/ui'
 import { Badge, Card, DataState, Provenance, Segmented } from '../components/ui'
-import { pagePropTypes } from '../propShapes'
+import type { AuditEntry, PageProps, Recommendation } from '../types'
 
-const TONE = { DETECTED: 'muted', GENERATED: 'info', APPROVED: 'ok', REJECTED: 'critical', OUTCOME: 'ok' }
-const FILTERS = ['PENDING', 'APPROVED', 'REJECTED', 'ALL']
+const TONE: Record<string, Tone> = {
+  DETECTED: 'muted',
+  GENERATED: 'info',
+  APPROVED: 'ok',
+  REJECTED: 'critical',
+  OUTCOME: 'ok',
+}
+const FILTERS = ['PENDING', 'APPROVED', 'REJECTED', 'ALL'] as const
+type Filter = (typeof FILTERS)[number]
 
-export default function Decisions({ refreshKey, onChange, facility }) {
-  const [filter, setFilter] = useState('PENDING')
+export default function Decisions({ refreshKey, onChange, facility }: PageProps) {
+  const [filter, setFilter] = useState<Filter>('PENDING')
   const [resetMsg, setResetMsg] = useState('')
-  const recs = useApi(withContext('/api/recommendations', facility), [refreshKey])
-  const audit = useApi('/api/audit', [refreshKey])
-  const rows = (recs.data?.rows || []).filter((r) => filter === 'ALL' || r.status === filter)
+  const recs = useApi<{ rows: Recommendation[] }>(withContext('/api/recommendations', facility), refreshKey)
+  const audit = useApi<{ rows: AuditEntry[] }>('/api/audit', refreshKey)
+  const rows = (recs.data?.rows ?? []).filter((rec) => filter === 'ALL' || rec.status === filter)
   const reset = async () => {
     try {
       await api('/api/reset', { method: 'POST' })
       setResetMsg('')
       onChange('Demo data regenerated and all decisions cleared.')
-    } catch (e) {
-      setResetMsg(`Reset failed: ${e.message}`)
+    } catch (failure) {
+      setResetMsg(`Reset failed: ${failure instanceof Error ? failure.message : String(failure)}`)
     }
   }
   return (
@@ -42,7 +50,10 @@ export default function Decisions({ refreshKey, onChange, facility }) {
             label="Filter recommendations by status"
             value={filter}
             onChange={setFilter}
-            options={FILTERS.map((f) => ({ value: f, label: f.charAt(0) + f.slice(1).toLowerCase() }))}
+            options={FILTERS.map((status) => ({
+              value: status,
+              label: status.charAt(0) + status.slice(1).toLowerCase(),
+            }))}
           />
           <DataState
             loading={recs.loading}
@@ -51,8 +62,8 @@ export default function Decisions({ refreshKey, onChange, facility }) {
             empty={!rows.length}
             emptyText={`No ${filter.toLowerCase()} recommendations for this view.`}
           >
-            {rows.map((r) => (
-              <RecommendationCard key={r.id} rec={r} onDecided={onChange} facility={facility} />
+            {rows.map((rec) => (
+              <RecommendationCard key={rec.id} rec={rec} onDecided={onChange} facility={facility} />
             ))}
           </DataState>
         </section>
@@ -60,7 +71,13 @@ export default function Decisions({ refreshKey, onChange, facility }) {
           title="Audit trail"
           icon={History}
           action={
-            <button type="button" className="btn ghost" onClick={reset}>
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                void reset()
+              }}
+            >
               <RotateCcw size={14} aria-hidden="true" /> Reset demo
             </button>
           }
@@ -68,24 +85,19 @@ export default function Decisions({ refreshKey, onChange, facility }) {
           <p className="sr-only" role="status">
             {resetMsg}
           </p>
-          <DataState
-            loading={audit.loading}
-            error={audit.error}
-            reload={audit.reload}
-            empty={!audit.data?.rows?.length}
-          >
+          <DataState loading={audit.loading} error={audit.error} reload={audit.reload} empty={!audit.data?.rows.length}>
             <div className="audit-wrap" tabIndex={0} role="region" aria-label="Audit events, newest first, scrollable">
               <ol className="audit">
-                {audit.data?.rows.map((e) => (
-                  <li key={e.id}>
+                {audit.data?.rows.map((entry) => (
+                  <li key={entry.id}>
                     <div>
-                      <Badge tone={TONE[e.event]}>{e.event}</Badge>{' '}
+                      <Badge tone={TONE[entry.event] ?? 'muted'}>{entry.event}</Badge>{' '}
                       <span className="muted small">
-                        <time dateTime={e.at}>{e.at.replace('T', ' ')}</time> · {e.actor}
+                        <time dateTime={entry.at}>{entry.at.replace('T', ' ')}</time> · {entry.actor}
                       </span>
                     </div>
                     <p className="small">
-                      <strong>{e.recommendation_id}</strong>: {e.note}
+                      <strong>{entry.recommendation_id}</strong>: {entry.note}
                     </p>
                   </li>
                 ))}
@@ -97,5 +109,3 @@ export default function Decisions({ refreshKey, onChange, facility }) {
     </>
   )
 }
-
-Decisions.propTypes = pagePropTypes

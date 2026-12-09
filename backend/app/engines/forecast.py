@@ -11,6 +11,7 @@ Days flagged as stocked out are censored: they are excluded from every demand es
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import date
 from itertools import pairwise
 
@@ -18,20 +19,28 @@ import numpy as np
 import pandas as pd
 from scipy.stats import nbinom
 
+from .types import Key, Record
+
 METHODS = ("seasonal_naive", "ma28", "ewma")
+INTERVAL = (0.1, 0.9)  # the 80% prediction interval checked for coverage
+COVER_LEVELS = (2, 4, 6, 8, 10)  # days of cover tested in the stockout-probability calibration
+CALIBRATION_EDGES = (0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0001)
+CALIBRATION_PATHS = 2000
 
 
-def _weekday_profile(s: pd.Series) -> np.ndarray:
-    tail = s.dropna().iloc[-84:]
+def _weekday_profile(history: pd.Series) -> np.ndarray:
+    """Demand on each weekday (Monday = 0) relative to the mean over the last 12 weeks."""
+    tail = history.dropna().iloc[-84:]
     if tail.empty or tail.mean() == 0:
         return np.ones(7)
-    by = tail.groupby(tail.index.map(lambda d: d.weekday())).mean()
-    prof = np.array([by.get(i, tail.mean()) for i in range(7)]) / tail.mean()
-    return np.where(prof > 0, prof, 1.0)
+    by_weekday = tail.groupby(tail.index.map(lambda day: day.weekday())).mean()
+    profile = np.array([by_weekday.get(weekday, tail.mean()) for weekday in range(7)]) / tail.mean()
+    return np.where(profile > 0, profile, 1.0)
 
 
-def _level(s: pd.Series, method: str) -> float:
-    clean = s.dropna()
+def _level(history: pd.Series, method: str) -> float:
+    """Current daily demand level under one method, ignoring censored days."""
+    clean = history.dropna()
     if clean.empty:
         return 0.0
     if method == "ma28":
@@ -41,69 +50,90 @@ def _level(s: pd.Series, method: str) -> float:
     return float(clean.iloc[-7:].mean())
 
 
-def predict(s: pd.Series, method: str, horizon_dates: Sequence[date]) -> np.ndarray:
+def predict(history: pd.Series, method: str, horizon_dates: Sequence[date]) -> np.ndarray:
     """Mean demand per future date from a daily demand series indexed by date (NaN = censored day)."""
     if method == "seasonal_naive":
-        clean = s.ffill().fillna(0)
-        last_week = clean.iloc[-7:]
-        lookup = {d.weekday(): v for d, v in last_week.items()}
-        return np.array([lookup.get(d.weekday(), last_week.mean()) for d in horizon_dates], dtype=float)
-    prof = _weekday_profile(s)
-    lvl = _level(s, method)
-    return np.array([lvl * prof[d.weekday()] for d in horizon_dates], dtype=float)
+        filled = history.ffill().fillna(0)
+        last_week = filled.iloc[-7:]
+        by_weekday = {day.weekday(): qty for day, qty in last_week.items()}
+        return np.array([by_weekday.get(day.weekday(), last_week.mean()) for day in horizon_dates], dtype=float)
+    profile = _weekday_profile(history)
+    level = _level(history, method)
+    return np.array([level * profile[day.weekday()] for day in horizon_dates], dtype=float)
+
+
+def _with_censoring(consumption: pd.DataFrame) -> pd.DataFrame:
+    """Consumption with a `demand` column that is NaN on stocked-out days (dispensing understates demand)."""
+    table = consumption.copy()
+    table["demand"] = table["qty"].where(table["stocked_out"] == 0)
+    return table
 
 
 def series_matrix(consumption: pd.DataFrame) -> dict[tuple[int, int], pd.Series]:
     """Demand series per (facility_id, medicine_id), with NaN on censored (stocked-out) days."""
-    out = {}
-    c = consumption.copy()
-    c["demand"] = c["qty"].where(c["stocked_out"] == 0)
-    for key, g in c.groupby(["facility_id", "medicine_id"]):
-        out[key] = g.set_index("date")["demand"].astype(float)
-    return out
+    return {
+        key: group.set_index("date")["demand"].astype(float)
+        for key, group in _with_censoring(consumption).groupby(["facility_id", "medicine_id"])
+    }
 
 
-def backtest(series: dict, origins: int = 4, horizon: int = 7) -> dict:
+def _windows(history: pd.Series, origins: int, horizon: int) -> list[tuple[int, pd.Series, pd.Series]]:
+    """Rolling-origin splits, oldest first: (cut-off index, training data, held-out week)."""
+    splits = []
+    for origin in range(origins, 0, -1):
+        cut = len(history) - origin * horizon
+        splits.append((cut, history.iloc[:cut], history.iloc[cut : cut + horizon]))
+    return splits
+
+
+@dataclass
+class _BacktestTotals:
+    """Absolute errors per method and the matching actual demand, summed over held-out days."""
+
+    abs_error: dict[str, float] = field(default_factory=lambda: dict.fromkeys(METHODS, 0.0))
+    actual: float = 0.0
+    naive_mae_scale: float = 0.0
+    points: int = 0
+
+
+def _score_series(history: pd.Series, origins: int, horizon: int, totals: _BacktestTotals) -> dict[str, float]:
+    """Backtest every method on one series; add its errors to `totals` and return its own WAPE per method."""
+    series_error = dict.fromkeys(METHODS, 0.0)
+    series_actual = 0.0
+    for _, train, test in _windows(history, origins, horizon):
+        observed = test.notna().values
+        if observed.sum() == 0:
+            continue
+        for method in METHODS:
+            forecast = predict(train, method, list(test.index))
+            error = np.abs(forecast[observed] - test.values[observed]).sum()
+            totals.abs_error[method] += error
+            series_error[method] += error
+        actual = test.values[observed].sum()
+        totals.actual += actual
+        series_actual += actual
+        totals.points += int(observed.sum())
+        # in-sample one-step seasonal naive MAE for MASE scaling
+        seen = train.dropna()
+        if len(seen) > 7:
+            totals.naive_mae_scale += np.abs(seen.values[7:] - seen.values[:-7]).mean() * observed.sum()
+    return {method: (series_error[method] / series_actual if series_actual > 0 else np.nan) for method in METHODS}
+
+
+def backtest(series: dict[Key, pd.Series], origins: int = 4, horizon: int = 7) -> Record:
     """Rolling-origin backtest. Returns overall metrics per method and per-series WAPE of each method."""
-    abs_err = dict.fromkeys(METHODS, 0.0)
-    actual_sum = 0.0
-    naive_mae_denom = 0.0
-    per_series = {}
-    n_points = 0
-    for key, s in series.items():
-        s_err = dict.fromkeys(METHODS, 0.0)
-        s_act = 0.0
-        for o in range(origins, 0, -1):
-            cut = len(s) - o * horizon
-            train, test = s.iloc[:cut], s.iloc[cut : cut + horizon]
-            mask = test.notna().values
-            if mask.sum() == 0:
-                continue
-            for m in METHODS:
-                pred = predict(train, m, list(test.index))
-                e = np.abs(pred[mask] - test.values[mask]).sum()
-                abs_err[m] += e
-                s_err[m] += e
-            a = test.values[mask].sum()
-            actual_sum += a
-            s_act += a
-            n_points += int(mask.sum())
-            # in-sample one-step seasonal naive MAE for MASE scaling
-            tr = train.dropna()
-            if len(tr) > 7:
-                naive_mae_denom += np.abs(tr.values[7:] - tr.values[:-7]).mean() * mask.sum()
-        per_series[key] = {m: (s_err[m] / s_act if s_act > 0 else np.nan) for m in METHODS}
-    overall = []
-    for m in METHODS:
-        overall.append(
-            dict(
-                method=m,
-                mae=round(abs_err[m] / max(n_points, 1), 3),
-                wape=round(abs_err[m] / actual_sum, 4) if actual_sum else None,
-                mase=round(abs_err[m] / naive_mae_denom, 3) if naive_mae_denom else None,
-            )
+    totals = _BacktestTotals()
+    per_series = {key: _score_series(history, origins, horizon, totals) for key, history in series.items()}
+    overall: list[Record] = [
+        dict(
+            method=method,
+            mae=round(totals.abs_error[method] / max(totals.points, 1), 3),
+            wape=round(totals.abs_error[method] / totals.actual, 4) if totals.actual else None,
+            mase=round(totals.abs_error[method] / totals.naive_mae_scale, 3) if totals.naive_mae_scale else None,
         )
-    champion = min(overall, key=lambda r: r["wape"])["method"]
+        for method in METHODS
+    ]
+    champion = min(overall, key=lambda row: row["wape"])["method"]
     return dict(
         methods=overall,
         champion=champion,
@@ -114,37 +144,93 @@ def backtest(series: dict, origins: int = 4, horizon: int = 7) -> dict:
     )
 
 
-def dispersion(s: pd.Series, mu: float) -> float:
-    """Negative-binomial shape k from recent variance: var = mu + mu^2/k. Clipped to [2, 200]."""
-    clean = s.dropna().iloc[-56:]
-    if len(clean) < 14 or mu <= 0:
+def dispersion(history: pd.Series, mean: float) -> float:
+    """Negative-binomial shape k from recent variance: var = mean + mean^2/k. Clipped to [2, 200]."""
+    clean = history.dropna().iloc[-56:]
+    if len(clean) < 14 or mean <= 0:
         return 10.0
-    resid = clean.values - clean.rolling(7, min_periods=1).mean().values
-    var = max(float(np.var(resid)) + mu * 0.0, 1e-6)
-    excess = var - mu
+    residual = clean.values - clean.rolling(7, min_periods=1).mean().values
+    variance = max(float(np.var(residual)) + mean * 0.0, 1e-6)
+    excess = variance - mean
     if excess <= 0:
         return 200.0
-    return float(np.clip(mu * mu / excess, 2.0, 200.0))
+    return float(np.clip(mean * mean / excess, 2.0, 200.0))
 
 
-def anomaly(s: pd.Series) -> dict:
+def anomaly(history: pd.Series) -> Record:
     """Robust z-score of recent days vs 28-day median/MAD, plus 7-day vs 28-day level ratio."""
-    clean = s.dropna()
+    clean = history.dropna()
     if len(clean) < 35:
         return dict(flag=False, max_z=0.0, ratio=1.0)
-    base = clean.iloc[-35:-7]
-    med = float(base.median())
-    mad = float((base - med).abs().median()) * 1.4826 or 1.0
+    baseline = clean.iloc[-35:-7]
+    median = float(baseline.median())
+    mad = float((baseline - median).abs().median()) * 1.4826 or 1.0
     recent = clean.iloc[-7:]
-    z = ((recent - med) / mad).values
-    ratio = float(recent.mean() / base.mean()) if base.mean() > 0 else 1.0
-    flag = bool((np.abs(z) > 3.5).sum() >= 2 or ratio > 1.4)
-    return dict(flag=flag, max_z=round(float(np.max(z)), 2), ratio=round(ratio, 2))
+    z_scores = ((recent - median) / mad).values
+    ratio = float(recent.mean() / baseline.mean()) if baseline.mean() > 0 else 1.0
+    flag = bool((np.abs(z_scores) > 3.5).sum() >= 2 or ratio > 1.4)
+    return dict(flag=flag, max_z=round(float(np.max(z_scores)), 2), ratio=round(ratio, 2))
+
+
+@dataclass
+class _AuditTotals:
+    """Running totals of the accuracy audit over every series and held-out week."""
+
+    champion_error: float = 0.0
+    oracle_error: float = 0.0
+    actual: float = 0.0
+    inside_interval: int = 0
+    days: int = 0
+    probabilities: list[float] = field(default_factory=list)
+    outcomes: list[float] = field(default_factory=list)
+
+
+def _audit_week(
+    totals: _AuditTotals, rng: np.random.Generator, forecast: np.ndarray, train: pd.Series, observed: np.ndarray
+) -> None:
+    """Score one held-out week: interval coverage, and P(demand > stock) against what actually happened."""
+    shape = dispersion(train, float(forecast.mean()))
+    success = shape / (shape + np.maximum(forecast, 1e-9))
+    low, high = nbinom.ppf(INTERVAL[0], shape, success), nbinom.ppf(INTERVAL[1], shape, success)
+    totals.inside_interval += int(((observed >= low) & (observed <= high)).sum())
+    totals.days += len(observed)
+    if forecast.sum() <= 0:
+        return
+    weekly_demand = rng.negative_binomial(shape, np.broadcast_to(success, (CALIBRATION_PATHS, len(observed)))).sum(1)
+    for cover in COVER_LEVELS:
+        stock = cover * forecast.mean()
+        totals.probabilities.append(float((weekly_demand > stock).mean()))
+        totals.outcomes.append(float(observed.sum() > stock))
+
+
+def _calibration(probabilities: np.ndarray, outcomes: np.ndarray) -> Record:
+    """Brier score against a no-skill baseline, and predicted vs observed rates per probability bin."""
+    brier = float(np.mean((probabilities - outcomes) ** 2))
+    no_skill = float(np.mean((outcomes.mean() - outcomes) ** 2))
+    bins = []
+    for low, high in pairwise(CALIBRATION_EDGES):
+        in_bin = (probabilities >= low) & (probabilities < high)
+        if in_bin.sum():
+            bins.append(
+                dict(
+                    range=f"{low:.0%}-{min(high, 1):.0%}",
+                    cases=int(in_bin.sum()),
+                    predicted=round(float(probabilities[in_bin].mean()), 3),
+                    observed=round(float(outcomes[in_bin].mean()), 3),
+                )
+            )
+    return dict(
+        cases=len(probabilities),
+        brier=round(brier, 4),
+        no_skill_brier=round(no_skill, 4),
+        brier_skill_score=round(1 - brier / no_skill, 3) if no_skill else None,
+        bins=bins,
+    )
 
 
 def accuracy_audit(
     consumption: pd.DataFrame, champion: str, origins: int = 4, horizon: int = 7, seed: int = 11
-) -> dict:
+) -> Record:
     """Three checks that the numbers can be trusted.
 
     All are measured on held-out weeks, using only data from before each cut-off:
@@ -157,70 +243,32 @@ def accuracy_audit(
        week. Reported as reliability bins and Brier score vs a no-skill baseline.
     """
     rng = np.random.default_rng(seed)
-    c = consumption.copy()
-    c["demand"] = c["qty"].where(c["stocked_out"] == 0)
-    has_truth = "true_mean" in c
-    err_champ = err_oracle = actual = 0.0
-    inside = total = 0
-    probs, outcomes = [], []
-    for _, group in c.groupby(["facility_id", "medicine_id"]):
-        g = group.set_index("date")
-        s = g["demand"].astype(float)
-        for o in range(origins, 0, -1):
-            cut = len(s) - o * horizon
-            train, test = s.iloc[:cut], s.iloc[cut : cut + horizon]
-            mask = test.notna().values
-            if mask.sum() < horizon:
+    table = _with_censoring(consumption)
+    has_truth = "true_mean" in table
+    totals = _AuditTotals()
+    for _, group in table.groupby(["facility_id", "medicine_id"]):
+        indexed = group.set_index("date")
+        history = indexed["demand"].astype(float)
+        for cut, train, test in _windows(history, origins, horizon):
+            if test.notna().values.sum() < horizon:
                 continue
-            mu = predict(train, champion, list(test.index))
-            y = test.values
-            err_champ += np.abs(mu - y).sum()
-            actual += y.sum()
+            forecast = predict(train, champion, list(test.index))
+            observed = test.values
+            totals.champion_error += np.abs(forecast - observed).sum()
+            totals.actual += observed.sum()
             if has_truth:
-                err_oracle += np.abs(g["true_mean"].iloc[cut : cut + horizon].values - y).sum()
-            k = dispersion(train, float(mu.mean()))
-            p = k / (k + np.maximum(mu, 1e-9))
-            lo, hi = nbinom.ppf(0.1, k, p), nbinom.ppf(0.9, k, p)
-            inside += int(((y >= lo) & (y <= hi)).sum())
-            total += len(y)
-            if mu.sum() <= 0:
-                continue
-            sims = rng.negative_binomial(k, np.broadcast_to(p, (2000, horizon))).sum(1)
-            for cover in (2, 4, 6, 8, 10):
-                stock = cover * mu.mean()
-                probs.append(float((sims > stock).mean()))
-                outcomes.append(float(y.sum() > stock))
-    probs, outcomes = np.array(probs), np.array(outcomes)
-    brier = float(np.mean((probs - outcomes) ** 2))
-    base = float(np.mean((outcomes.mean() - outcomes) ** 2))
-    bins = []
-    edges = [0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0001]
-    for a, b in pairwise(edges):
-        sel = (probs >= a) & (probs < b)
-        if sel.sum():
-            bins.append(
-                dict(
-                    range=f"{a:.0%}-{min(b, 1):.0%}",
-                    cases=int(sel.sum()),
-                    predicted=round(float(probs[sel].mean()), 3),
-                    observed=round(float(outcomes[sel].mean()), 3),
-                )
-            )
-    champ_wape = err_champ / actual
-    out = dict(
+                truth = indexed["true_mean"].iloc[cut : cut + horizon].values
+                totals.oracle_error += np.abs(truth - observed).sum()
+            _audit_week(totals, rng, forecast, train, observed)
+    champion_wape = totals.champion_error / totals.actual
+    result = dict(
         champion=champion,
-        champion_wape=round(champ_wape, 4),
-        interval_coverage=round(inside / max(total, 1), 3),
-        interval_nominal=0.8,
-        stockout_calibration=dict(
-            cases=len(probs),
-            brier=round(brier, 4),
-            no_skill_brier=round(base, 4),
-            brier_skill_score=round(1 - brier / base, 3) if base else None,
-            bins=bins,
-        ),
+        champion_wape=round(champion_wape, 4),
+        interval_coverage=round(totals.inside_interval / max(totals.days, 1), 3),
+        interval_nominal=INTERVAL[1] - INTERVAL[0],
+        stockout_calibration=_calibration(np.array(totals.probabilities), np.array(totals.outcomes)),
     )
     if has_truth:
-        floor = err_oracle / actual
-        out.update(noise_floor_wape=round(floor, 4), gap_to_floor=round(champ_wape / floor - 1, 3))
-    return out
+        floor = totals.oracle_error / totals.actual
+        result.update(noise_floor_wape=round(floor, 4), gap_to_floor=round(champion_wape / floor - 1, 3))
+    return result

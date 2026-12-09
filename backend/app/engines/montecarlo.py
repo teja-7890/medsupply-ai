@@ -60,36 +60,38 @@ class _Layers:
     arrive: np.ndarray  # (N, B) day the layer becomes available on each path (0 for on-hand stock)
 
 
-def _layers(inp: SeriesInput, rng: np.random.Generator, n: int) -> _Layers | None:
+def _layers(series: SeriesInput, rng: np.random.Generator, n_paths: int) -> _Layers | None:
     """Collect on-hand batches and arrivals; arrival days are sampled per path. None if there is no stock at all."""
-    qty, exp, arr = [], [], []
-    for q, e in inp.batches:
-        if q > 0:
-            qty.append(float(q))
-            exp.append(float(e))
-            arr.append(np.zeros(n))
-    for q, m, sd, e in inp.arrivals:
-        if q > 0:
-            day = np.maximum(np.rint(m + rng.normal(0, sd, n) if sd > 0 else np.full(n, m)), 0)
-            qty.append(float(q))
-            exp.append(float(e))
-            arr.append(day)
-    if not qty:
+    quantities: list[float] = []
+    expiries: list[float] = []
+    available_from: list[np.ndarray] = []
+    for qty, expiry_day in series.batches:
+        if qty > 0:
+            quantities.append(float(qty))
+            expiries.append(float(expiry_day))
+            available_from.append(np.zeros(n_paths))
+    for qty, mean_day, sd_day, expiry_day in series.arrivals:
+        if qty > 0:
+            jitter = mean_day + rng.normal(0, sd_day, n_paths) if sd_day > 0 else np.full(n_paths, mean_day)
+            quantities.append(float(qty))
+            expiries.append(float(expiry_day))
+            available_from.append(np.maximum(np.rint(jitter), 0))
+    if not quantities:
         return None
-    order = np.argsort(exp, kind="stable")
-    return _Layers(np.array(qty)[order], np.array(exp)[order], np.stack(arr, 1)[:, order])
+    order = np.argsort(expiries, kind="stable")
+    return _Layers(np.array(quantities)[order], np.array(expiries)[order], np.stack(available_from, 1)[:, order])
 
 
 def _without_stock(demand: np.ndarray, horizon: int) -> SeriesResult:
     """Every day with demand is a stockout day when there is no stock and nothing arriving."""
-    n = demand.shape[0]
+    n_paths = demand.shape[0]
     has_demand = demand > 0
     zeros = np.zeros(horizon)
     return SeriesResult(
         first_stockout=np.where(has_demand.any(1), np.argmax(has_demand, 1), horizon),
         stockout_days=has_demand.sum(1).astype(float),
         unmet=demand.sum(1),
-        waste=np.zeros(n),
+        waste=np.zeros(n_paths),
         stock_p10=zeros,
         stock_p50=zeros,
         stock_p90=zeros,
@@ -100,44 +102,44 @@ def _without_stock(demand: np.ndarray, horizon: int) -> SeriesResult:
 
 def _serve(demand: np.ndarray, layers: _Layers, horizon: int) -> SeriesResult:
     """Day by day: write off expired layers, then serve demand first-expiry-first-out."""
-    n = demand.shape[0]
-    rem = np.broadcast_to(layers.qty, (n, len(layers.qty))).copy()
-    waste, unmet, so_days, so14, unmet14 = (np.zeros(n) for _ in range(5))
-    first = np.full(n, horizon)
-    stock = np.zeros((n, horizon))
-    for t in range(horizon):
-        active = layers.arrive <= t
-        expired = layers.expiry <= t
+    n_paths = demand.shape[0]
+    remaining = np.broadcast_to(layers.qty, (n_paths, len(layers.qty))).copy()
+    waste, unmet, stockout_days, stockout_days_14, unmet_14 = (np.zeros(n_paths) for _ in range(5))
+    first_stockout = np.full(n_paths, horizon)
+    stock = np.zeros((n_paths, horizon))
+    for day in range(horizon):
+        arrived = layers.arrive <= day
+        expired = layers.expiry <= day
         if expired.any():
-            waste += (rem[:, expired] * active[:, expired]).sum(1)
-            rem[:, expired] = np.where(active[:, expired], 0.0, rem[:, expired])
-        d = demand[:, t].copy()
-        for b in range(len(layers.qty)):
-            take = np.minimum(d, rem[:, b] * active[:, b])
-            rem[:, b] -= take
-            d -= take
-        short = d > EPS
-        unmet += d
-        so_days += short
-        if t < CRISIS_DAYS:
-            so14 += short
-            unmet14 += d
-        first = np.where(short & (first == horizon), t, first)
-        stock[:, t] = (rem * active).sum(1)
-    pct = np.percentile(stock, [10, 50, 90], axis=0)
-    return SeriesResult(first, so_days, unmet, waste, pct[0], pct[1], pct[2], so14, unmet14)
+            waste += (remaining[:, expired] * arrived[:, expired]).sum(1)
+            remaining[:, expired] = np.where(arrived[:, expired], 0.0, remaining[:, expired])
+        short_by = demand[:, day].copy()
+        for layer in range(len(layers.qty)):
+            take = np.minimum(short_by, remaining[:, layer] * arrived[:, layer])
+            remaining[:, layer] -= take
+            short_by -= take
+        stocked_out = short_by > EPS
+        unmet += short_by
+        stockout_days += stocked_out
+        if day < CRISIS_DAYS:
+            stockout_days_14 += stocked_out
+            unmet_14 += short_by
+        first_stockout = np.where(stocked_out & (first_stockout == horizon), day, first_stockout)
+        stock[:, day] = (remaining * arrived).sum(1)
+    p10, p50, p90 = np.percentile(stock, [10, 50, 90], axis=0)
+    return SeriesResult(first_stockout, stockout_days, unmet, waste, p10, p50, p90, stockout_days_14, unmet_14)
 
 
-def run(inp: SeriesInput, n: int = N_PATHS, horizon: int = HORIZON) -> SeriesResult:
-    """Simulate `n` demand paths over `horizon` days for one series.
+def run(series: SeriesInput, n_paths: int = N_PATHS, horizon: int = HORIZON) -> SeriesResult:
+    """Simulate `n_paths` demand paths over `horizon` days for one series.
 
     Demand is drawn before any arrival noise from a per-series seed, so two policies simulated on the same series
     face identical demand (common random numbers) and their difference is not sampling noise.
     """
-    rng = np.random.default_rng(inp.seed)
-    mu = np.clip(inp.mu[:horizon], EPS, None)
-    k = max(inp.k, 1e-3)
-    demand = rng.negative_binomial(k, np.broadcast_to(k / (k + mu), (n, horizon))).astype(float)
-    demand[:, mu <= 1e-8] = 0.0
-    layers = _layers(inp, rng, n)
+    rng = np.random.default_rng(series.seed)
+    mean = np.clip(series.mu[:horizon], EPS, None)
+    shape = max(series.k, 1e-3)
+    demand = rng.negative_binomial(shape, np.broadcast_to(shape / (shape + mean), (n_paths, horizon))).astype(float)
+    demand[:, mean <= 1e-8] = 0.0
+    layers = _layers(series, rng, n_paths)
     return _without_stock(demand, horizon) if layers is None else _serve(demand, layers, horizon)

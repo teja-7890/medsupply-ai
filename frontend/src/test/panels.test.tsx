@@ -40,13 +40,13 @@ describe('SimulationResults', () => {
   it('compares the four policies, marks the recommended one and states what each prevents', async () => {
     const { container } = render(<SimulationResults result={simulation} />)
     const policies = screen.getAllByRole('heading', { level: 3 })
-    expect(policies.map((h) => h.textContent)).toEqual([
+    expect(policies.map((heading) => heading.textContent)).toEqual([
       'Do nothing',
       'Redistribute',
       'Emergency procurement',
       'Combined (recommended)',
     ])
-    expect(policies[3].closest('li')).toHaveClass('best')
+    expect(policies.at(-1)?.closest('li')).toHaveClass('best')
     expect(screen.getAllByText(/^Prevents/)).toHaveLength(3)
     expect(screen.getByText(/No safe transfer exists/)).toBeInTheDocument()
     expect(screen.getByRole('img', { name: /Do nothing 38(\.0)?; Redistribute 5\.5/ })).toBeInTheDocument()

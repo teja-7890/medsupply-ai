@@ -10,6 +10,8 @@ from datetime import date
 
 import pandas as pd
 
+from .types import Record
+
 
 def project(batches: pd.DataFrame, daily_mean: dict[tuple[int, int], float], as_of: date) -> pd.DataFrame:
     """Project how much of each batch will be used before it expires.
@@ -22,48 +24,35 @@ def project(batches: pd.DataFrame, daily_mean: dict[tuple[int, int], float], as_
     Returns:
         One row per batch with days_to_expiry, projected_use, projected_waste and waste_value.
     """
-    out = []
-    for (f, m), g in batches.groupby(["facility_id", "medicine_id"]):
-        mu = max(daily_mean.get((f, m), 0.0), 0.0)
-        day = 0.0  # day on which the next unit is consumed
-        for _, b in g.sort_values("expiry_date").iterrows():
-            dte = (b.expiry_date - as_of).days
-            if dte <= 0:
-                out.append(
-                    dict(
-                        batch_id=b.id,
-                        facility_id=f,
-                        medicine_id=m,
-                        batch_no=b.batch_no,
-                        quantity=int(b.quantity),
-                        expiry_date=b.expiry_date,
-                        days_to_expiry=dte,
-                        projected_use=0,
-                        projected_waste=int(b.quantity),
-                        unit_cost=b.unit_cost,
-                    )
-                )
-                continue
-            start = max(day, 0.0)
-            capacity = max(dte - start, 0.0) * mu
-            use = min(float(b.quantity), capacity)
-            waste = float(b.quantity) - use
-            day = start + (use / mu if mu > 0 else 0.0)
-            out.append(
+    rows: list[Record] = []
+    for (facility_id, medicine_id), group in batches.groupby(["facility_id", "medicine_id"]):
+        mean_demand = max(daily_mean.get((facility_id, medicine_id), 0.0), 0.0)
+        next_use_day = 0.0  # day on which the next unit is consumed
+        for _, batch in group.sort_values("expiry_date").iterrows():
+            days_to_expiry = (batch.expiry_date - as_of).days
+            if days_to_expiry <= 0:
+                used, wasted = 0, int(batch.quantity)
+            else:
+                start = max(next_use_day, 0.0)
+                capacity = max(days_to_expiry - start, 0.0) * mean_demand
+                use = min(float(batch.quantity), capacity)
+                next_use_day = start + (use / mean_demand if mean_demand > 0 else 0.0)
+                used, wasted = round(use), round(float(batch.quantity) - use)
+            rows.append(
                 dict(
-                    batch_id=b.id,
-                    facility_id=f,
-                    medicine_id=m,
-                    batch_no=b.batch_no,
-                    quantity=int(b.quantity),
-                    expiry_date=b.expiry_date,
-                    days_to_expiry=dte,
-                    projected_use=round(use),
-                    projected_waste=round(waste),
-                    unit_cost=b.unit_cost,
+                    batch_id=batch.id,
+                    facility_id=facility_id,
+                    medicine_id=medicine_id,
+                    batch_no=batch.batch_no,
+                    quantity=int(batch.quantity),
+                    expiry_date=batch.expiry_date,
+                    days_to_expiry=days_to_expiry,
+                    projected_use=used,
+                    projected_waste=wasted,
+                    unit_cost=batch.unit_cost,
                 )
             )
-    df = pd.DataFrame(out)
-    if not df.empty:
-        df["waste_value"] = (df.projected_waste * df.unit_cost).round(2)
-    return df
+    table = pd.DataFrame(rows)
+    if not table.empty:
+        table["waste_value"] = (table.projected_waste * table.unit_cost).round(2)
+    return table

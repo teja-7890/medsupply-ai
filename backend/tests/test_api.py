@@ -1,5 +1,9 @@
 """API contract, input validation, security and user-context tests."""
 
+import base64
+import hashlib
+import re
+
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -10,11 +14,12 @@ from app.api import auth
 from app.api.exports import safe_cell, to_csv
 from app.config import Settings
 from app.main import app
-from app.security import RateLimiter, safe_static_file
+from app.security import RateLimiter, client_address, safe_static_file
 
 
-def _request_from(host: str) -> Request:
-    return Request({"type": "http", "client": (host, 1), "headers": []})
+def _request_from(host: str, forwarded_for: str | None = None) -> Request:
+    headers = [(b"x-forwarded-for", forwarded_for.encode())] if forwarded_for else []
+    return Request({"type": "http", "client": (host, 1), "headers": headers})
 
 
 @pytest.fixture(scope="module")
@@ -29,10 +34,10 @@ def test_every_data_response_has_provenance(client):
 
 
 def test_security_headers_present(client):
-    r = client.get("/api/health")
-    assert r.headers["x-content-type-options"] == "nosniff"
-    assert r.headers["x-frame-options"] == "DENY"
-    assert "default-src 'self'" in r.headers["content-security-policy"]
+    headers = client.get("/api/health").headers
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["x-frame-options"] == "DENY"
+    assert "default-src 'self'" in headers["content-security-policy"]
 
 
 @pytest.mark.parametrize(
@@ -52,8 +57,8 @@ def test_simulate_rejects_invalid_input(client, payload):
 
 
 def test_simulate_rejects_unknown_facility(client):
-    r = client.post("/api/simulate", json={"transforms": [{"type": "closure", "facility_code": "PHC-99"}]})
-    assert r.status_code == 422
+    response = client.post("/api/simulate", json={"transforms": [{"type": "closure", "facility_code": "PHC-99"}]})
+    assert response.status_code == 422
 
 
 def test_decision_validation(client):
@@ -78,13 +83,35 @@ def test_path_traversal_blocked(tmp_path):
 
 def test_rate_limiter_blocks_bursts():
     limiter = RateLimiter(per_minute=3)
-    req = _request_from("1.2.3.4")
+    request = _request_from("1.2.3.4")
     for _ in range(3):
-        limiter(req)
-    with pytest.raises(HTTPException) as e:
-        limiter(req)
-    assert e.value.status_code == 429
+        limiter(request)
+    with pytest.raises(HTTPException) as refused:
+        limiter(request)
+    assert refused.value.status_code == 429
     limiter(_request_from("5.6.7.8"))  # other clients are unaffected
+
+
+@pytest.mark.parametrize(
+    ("forwarded", "hops", "expected"),
+    [
+        ("203.0.113.9", 0, "10.0.0.1"),  # no trusted proxy: forwarding headers are ignored
+        ("203.0.113.9", 1, "203.0.113.9"),  # one proxy: the entry it appended
+        ("6.6.6.6, 203.0.113.9", 1, "203.0.113.9"),  # a forged entry sent by the client is ignored
+        ("6.6.6.6, 203.0.113.9, 10.0.0.7", 2, "203.0.113.9"),  # two proxies
+        (None, 1, "10.0.0.1"),  # header missing: fall back to the TCP peer
+    ],
+)
+def test_client_address_cannot_be_spoofed(forwarded, hops, expected):
+    assert client_address(_request_from("10.0.0.1", forwarded), hops) == expected
+
+
+def test_rate_limiter_keys_on_the_real_client_behind_a_proxy():
+    limiter = RateLimiter(per_minute=1, trusted_proxies=1)
+    limiter(_request_from("10.0.0.1", "1.1.1.1, 203.0.113.9"))
+    with pytest.raises(HTTPException):  # rotating the forged entry does not reset the limit
+        limiter(_request_from("10.0.0.1", "2.2.2.2, 203.0.113.9"))
+    limiter(_request_from("10.0.0.1", "198.51.100.4"))  # a different real client is unaffected
 
 
 def test_rate_limiter_memory_is_bounded(monkeypatch):
@@ -102,12 +129,12 @@ def test_facility_context_scopes_and_personalises(client):
     assert district["context"]["role"] == "district"
     assert donor["context"]["role"] == "facility"
     assert len(donor["data"]["rows"]) <= len(district["data"]["rows"])
-    fid = donor["context"]["facility_id"]
-    assert all(fid in r["facility_ids"] for r in donor["data"]["rows"])
-    transfer = next(r for r in donor["data"]["rows"] if r["type"] == "TRANSFER")
+    facility_id = donor["context"]["facility_id"]
+    assert all(facility_id in rec["facility_ids"] for rec in donor["data"]["rows"])
+    transfer = next(rec for rec in donor["data"]["rows"] if rec["type"] == "TRANSFER")
     assert transfer["your_action"].startswith("Pack and dispatch")
     receiver = client.get("/api/recommendations?facility=PHC-3").json()["data"]["rows"]
-    assert any(r["your_action"].startswith("Expect") for r in receiver)
+    assert any(rec["your_action"].startswith("Expect") for rec in receiver)
 
 
 def test_facility_overview_counts_only_that_facility(client):
@@ -125,7 +152,7 @@ def test_briefing_adapts_to_role(client):
     assert district["actions"]
     assert len(district["actions"]) <= 5
     assert donor["role"] == "In-charge, CHC Kheda"
-    assert any(a["text"].startswith("Pack and dispatch") for a in donor["actions"])
+    assert any(action["text"].startswith("Pack and dispatch") for action in donor["actions"])
 
 
 def test_briefing_headline_names_most_urgent_item(client):
@@ -135,15 +162,15 @@ def test_briefing_headline_names_most_urgent_item(client):
 
 
 def test_csv_exports(client):
-    r = client.get("/api/export/procurement.csv")
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("text/csv")
-    assert "attachment" in r.headers["content-disposition"]
-    header, *rows = r.text.strip().splitlines()
+    orders = client.get("/api/export/procurement.csv")
+    assert orders.status_code == 200
+    assert orders.headers["content-type"].startswith("text/csv")
+    assert "attachment" in orders.headers["content-disposition"]
+    header, *rows = orders.text.strip().splitlines()
     assert header.startswith("Urgency,Facility,Medicine")
     assert rows
-    t = client.get("/api/export/transfers.csv")
-    assert "Units saved from expiry" in t.text.splitlines()[0]
+    transfers = client.get("/api/export/transfers.csv")
+    assert "Units saved from expiry" in transfers.text.splitlines()[0]
 
 
 def test_csv_formula_injection_neutralised():
@@ -157,21 +184,23 @@ def test_csv_formula_injection_neutralised():
 # ---------------------------------------------------------------- authorisation by user context
 def test_facility_cannot_decide_for_another_facility(client):
     recs = client.get("/api/recommendations").json()["data"]["rows"]
-    transfer = next(r for r in recs if r["type"] == "TRANSFER" and r["status"] == "PENDING")
-    r = client.post(
+    transfer = next(rec for rec in recs if rec["type"] == "TRANSFER" and rec["status"] == "PENDING")
+    response = client.post(
         f"/api/recommendations/{transfer['id']}/decision", json={"decision": "approve", "facility": "PHC-1"}
     )
-    assert r.status_code == 403
+    assert response.status_code == 403
 
 
 def test_decision_records_actor_in_audit(client):
     client.post("/api/reset")
     recs = client.get("/api/recommendations?facility=PHC-2").json()["data"]["rows"]
-    rec = next(r for r in recs if r["status"] == "PENDING")
-    r = client.post(f"/api/recommendations/{rec['id']}/decision", json={"decision": "reject", "facility": "PHC-2"})
-    assert r.status_code == 200
+    rec = next(candidate for candidate in recs if candidate["status"] == "PENDING")
+    response = client.post(
+        f"/api/recommendations/{rec['id']}/decision", json={"decision": "reject", "facility": "PHC-2"}
+    )
+    assert response.status_code == 200
     events = client.get("/api/audit").json()["data"]["rows"]
-    assert any(e["recommendation_id"] == rec["id"] and e["actor"] == "In-charge, PHC Kalpi" for e in events)
+    assert any(entry["recommendation_id"] == rec["id"] and entry["actor"] == "In-charge, PHC Kalpi" for entry in events)
 
 
 # ---------------------------------------------------------------- token, body size, headers
@@ -191,10 +220,10 @@ def test_oversized_body_rejected(client):
 
 
 def test_hsts_and_csp_without_unsafe_inline(client):
-    h = client.get("/api/health").headers
-    assert "max-age" in h["strict-transport-security"]
-    assert "unsafe-inline" not in h["content-security-policy"]
-    assert h["cache-control"] == "no-store"
+    headers = client.get("/api/health").headers
+    assert "max-age" in headers["strict-transport-security"]
+    assert "unsafe-inline" not in headers["content-security-policy"]
+    assert headers["cache-control"] == "no-store"
 
 
 def test_every_read_endpoint_responds(client):
@@ -213,6 +242,22 @@ def test_every_read_endpoint_responds(client):
     ]:
         assert client.get(url).status_code == 200, url
     assert client.get("/api/series/7/999").status_code == 404
+
+
+def test_api_docs_page_has_its_own_narrow_csp(client):
+    page = client.get("/docs")
+    assert page.status_code == 200
+    csp = page.headers["content-security-policy"]
+    inline = re.search(r"<script>(.*?)</script>", page.text, re.DOTALL).group(1)
+    digest = base64.b64encode(hashlib.sha256(inline.encode()).digest()).decode()
+    assert f"'sha256-{digest}'" in csp  # the one inline script is allowed by hash ...
+    assert "unsafe-inline" not in csp  # ... never by 'unsafe-inline'
+    assert "https://cdn.jsdelivr.net" in csp
+    assert (
+        client.get("/api/health")
+        .headers["content-security-policy"]
+        .startswith("default-src 'self'; script-src 'self';")
+    )
 
 
 def test_single_page_app_served_safely(monkeypatch, tmp_path, client):

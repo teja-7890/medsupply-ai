@@ -12,3 +12,7 @@ __pycache__/
 .vscode/
 .idea/
 .ruff_cache/
+*.tsbuildinfo
+.mypy_cache/
+.coverage
+htmlcov/

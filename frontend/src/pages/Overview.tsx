@@ -1,4 +1,3 @@
-import PropTypes from 'prop-types'
 import { AlertTriangle, ArrowRightLeft, Clock, MapPin, Pill, Sparkles, TrendingDown } from 'lucide-react'
 import {
   CartesianGrid,
@@ -16,13 +15,23 @@ import { axisTick, GRID_STROKE, TOOLTIP_STYLE, WIDE_MARGIN } from '../chartTheme
 import Briefing from '../components/Briefing'
 import FacilityMap from '../components/FacilityMap'
 import { Card, DataState, Kpi, Provenance, RiskPill, Table } from '../components/ui'
-import { mapFacilityShape, pagePropTypes, recommendationShape, routeShape } from '../propShapes'
+import type { OverviewData, PageProps, RecommendationType } from '../types'
 
 const LINE_COLORS = ['#ff5470', '#38bdf8', '#c4b5fd']
 const DASHES = [undefined, '6 3', '2 3'] // lines differ by pattern as well as colour
 
-export default function Overview({ go, refreshKey, facility }) {
-  const { loading, error, data, meta, reload } = useApi(withContext('/api/overview', facility), [refreshKey])
+/** Where each kind of recommendation is acted on, and the button text that leads there. */
+const NEXT_STEP: Record<RecommendationType, { page: string; verb: string }> = {
+  TRANSFER: { page: 'redistribution', verb: 'View plan' },
+  EMERGENCY_PROCURE: { page: 'procurement', verb: 'Review order' },
+  EXPIRY_ACTION: { page: 'risk', verb: 'Inspect' },
+}
+
+export default function Overview({ go, refreshKey, facility }: PageProps) {
+  const { loading, error, data, meta, reload } = useApi<OverviewData>(
+    withContext('/api/overview', facility),
+    refreshKey,
+  )
   return (
     <>
       <div className="hero">
@@ -40,41 +49,46 @@ export default function Overview({ go, refreshKey, facility }) {
   )
 }
 
-function OverviewBody({ data, go }) {
-  const k = data.kpis
-  const days = Array.from({ length: 15 }, (_, d) => d)
-  const chart = days.map((d) => {
-    const row = { day: d === 0 ? 'Today' : `Day ${d}` }
-    data.top_risks.forEach((r, i) => {
-      row[`s${i}`] = r.stock_p50[d]
+function OverviewBody({ data, go }: { data: OverviewData; go: PageProps['go'] }) {
+  const kpis = data.kpis
+  const days = Array.from({ length: 15 }, (_, day) => day)
+  const chart = days.map((day) => {
+    const row: Record<string, string | number | undefined> = { day: day === 0 ? 'Today' : `Day ${day}` }
+    data.top_risks.forEach((item, index) => {
+      row[`s${index}`] = item.stock_p50?.[day]
     })
     return row
   })
-  const series = data.top_risks.map((r) => `${r.medicine.split(' ')[0]} at ${r.facility}`)
+  const series = data.top_risks.map((item) => `${item.medicine.split(' ')[0]} at ${item.facility}`)
   return (
     <>
       <section aria-label="Key figures" className="kpis">
-        <Kpi icon={Pill} label="Medicines tracked" value={k.medicines_tracked} sub={`${k.facilities} facilities`} />
+        <Kpi
+          icon={Pill}
+          label="Medicines tracked"
+          value={kpis.medicines_tracked}
+          sub={`${kpis.facilities} facilities`}
+        />
         <Kpi
           icon={AlertTriangle}
           tone="critical"
           label="At risk of stockout (≤ 7 days)"
-          value={k.at_risk_7d}
-          sub={`${k.at_risk_14d} within 14 days`}
+          value={kpis.at_risk_7d}
+          sub={`${kpis.at_risk_14d} within 14 days`}
         />
         <Kpi
           icon={Clock}
           tone="warning"
           label="Batches expiring (≤ 30 days)"
-          value={k.expiring_30d_batches}
-          sub={`${num(k.expiring_30d_units)} units · ${inr(k.projected_waste_value)} projected waste`}
+          value={kpis.expiring_30d_batches}
+          sub={`${num(kpis.expiring_30d_units)} units · ${inr(kpis.projected_waste_value)} projected waste`}
         />
         <Kpi
           icon={ArrowRightLeft}
           tone="ok"
           label="Suggested transfers"
-          value={k.suggested_transfers}
-          sub={`${k.urgent_orders} urgent order(s)`}
+          value={kpis.suggested_transfers}
+          sub={`${kpis.urgent_orders} urgent order(s)`}
         />
       </section>
       <div className="grid-3">
@@ -93,15 +107,15 @@ function OverviewBody({ data, go }) {
                     <Tooltip contentStyle={TOOLTIP_STYLE} />
                     <Legend wrapperStyle={{ fontSize: 12 }} />
                     <ReferenceLine y={0} stroke="#ff5470" strokeDasharray="4 4" />
-                    {data.top_risks.map((r, i) => (
+                    {data.top_risks.map((item, index) => (
                       <Line
-                        key={r.facility_id * 100 + r.medicine_id}
+                        key={item.facility_id * 100 + item.medicine_id}
                         type="monotone"
-                        dataKey={`s${i}`}
-                        name={series[i]}
-                        stroke={LINE_COLORS[i]}
+                        dataKey={`s${index}`}
+                        name={series[index]}
+                        stroke={LINE_COLORS[index]}
                         strokeWidth={2}
-                        strokeDasharray={DASHES[i]}
+                        strokeDasharray={DASHES[index]}
                         dot={false}
                         isAnimationActive={false}
                       />
@@ -110,11 +124,11 @@ function OverviewBody({ data, go }) {
                 </ResponsiveContainer>
               </div>
               <figcaption className="chips">
-                {data.top_risks.map((r, i) => (
-                  <span key={series[i]} className="chip" style={{ borderColor: LINE_COLORS[i] }}>
-                    {series[i]}:{' '}
-                    {r.expected_stockout_date ? `stockout ~${r.expected_stockout_date}` : 'no stockout expected'} ·
-                    P(≤7d) {pct(r.p_stockout_7)}
+                {data.top_risks.map((item, index) => (
+                  <span key={series[index]} className="chip" style={{ borderColor: LINE_COLORS[index] }}>
+                    {series[index]}:{' '}
+                    {item.expected_stockout_date ? `stockout ~${item.expected_stockout_date}` : 'no stockout expected'}{' '}
+                    · P(≤7d) {pct(item.p_stockout_7)}
                   </span>
                 ))}
               </figcaption>
@@ -125,11 +139,11 @@ function OverviewBody({ data, go }) {
                   captionHidden={false}
                   columns={['Day', ...series]}
                 >
-                  {days.map((d) => (
-                    <tr key={d}>
-                      <th scope="row">{d === 0 ? 'Today' : `Day ${d}`}</th>
-                      {data.top_risks.map((r) => (
-                        <td key={r.facility_id * 100 + r.medicine_id}>{num(r.stock_p50[d])}</td>
+                  {days.map((day) => (
+                    <tr key={day}>
+                      <th scope="row">{day === 0 ? 'Today' : `Day ${day}`}</th>
+                      {data.top_risks.map((item) => (
+                        <td key={item.facility_id * 100 + item.medicine_id}>{num(item.stock_p50?.[day])}</td>
                       ))}
                     </tr>
                   ))}
@@ -142,7 +156,13 @@ function OverviewBody({ data, go }) {
           title="Facility network"
           icon={MapPin}
           action={
-            <button type="button" className="btn ghost" onClick={() => go('redistribution')}>
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                go('redistribution')
+              }}
+            >
               View transfers
             </button>
           }
@@ -158,25 +178,35 @@ function OverviewBody({ data, go }) {
           title="Recommendations"
           icon={Sparkles}
           action={
-            <button type="button" className="btn ghost" onClick={() => go('decisions')}>
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                go('decisions')
+              }}
+            >
               View all
             </button>
           }
         >
           <DataState empty={!data.recommendations.length} emptyText="No pending recommendations for this view.">
             <ul className="mini-recs">
-              {data.recommendations.map((r) => {
-                const target =
-                  r.type === 'TRANSFER' ? 'redistribution' : r.type === 'EMERGENCY_PROCURE' ? 'procurement' : 'risk'
-                const verb =
-                  r.type === 'TRANSFER' ? 'View plan' : r.type === 'EMERGENCY_PROCURE' ? 'Review order' : 'Inspect'
+              {data.recommendations.map((item) => {
+                const { page: target, verb } = NEXT_STEP[item.type]
                 return (
-                  <li key={r.id} className={`mini-rec mini-${r.type.toLowerCase()}`}>
+                  <li key={item.id} className={`mini-rec mini-${item.type.toLowerCase()}`}>
                     <div>
-                      <p className="mini-title">{r.title}</p>
-                      <p>{r.your_action || r.what}</p>
+                      <p className="mini-title">{item.title}</p>
+                      <p>{item.your_action ?? item.what}</p>
                     </div>
-                    <button type="button" className="btn" onClick={() => go(target)} aria-label={`${verb}: ${r.title}`}>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        go(target)
+                      }}
+                      aria-label={`${verb}: ${item.title}`}
+                    >
                       {verb}
                     </button>
                   </li>
@@ -192,18 +222,18 @@ function OverviewBody({ data, go }) {
             caption="Highest stockout risks"
             columns={['Facility', 'Medicine', 'Days of stock', 'P(≤7d)', 'P(≤14d)', 'Expected stockout']}
           >
-            {data.top_risks.map((r) => (
-              <tr key={r.facility_id * 100 + r.medicine_id}>
-                <td>{r.facility}</td>
-                <td>{r.medicine}</td>
-                <td>{num(r.days_of_stock, 1)}</td>
+            {data.top_risks.map((item) => (
+              <tr key={item.facility_id * 100 + item.medicine_id}>
+                <td>{item.facility}</td>
+                <td>{item.medicine}</td>
+                <td>{num(item.days_of_stock, 1)}</td>
                 <td>
-                  <RiskPill p={r.p_stockout_7} />
+                  <RiskPill probability={item.p_stockout_7} />
                 </td>
                 <td>
-                  <RiskPill p={r.p_stockout_14} />
+                  <RiskPill probability={item.p_stockout_14} />
                 </td>
-                <td>{r.expected_stockout_date || '> 30 days'}</td>
+                <td>{item.expected_stockout_date ?? '> 30 days'}</td>
               </tr>
             ))}
           </Table>
@@ -211,28 +241,4 @@ function OverviewBody({ data, go }) {
       </Card>
     </>
   )
-}
-
-Overview.propTypes = pagePropTypes
-
-OverviewBody.propTypes = {
-  data: PropTypes.shape({
-    kpis: PropTypes.objectOf(PropTypes.number).isRequired,
-    top_risks: PropTypes.arrayOf(
-      PropTypes.shape({
-        facility_id: PropTypes.number.isRequired,
-        medicine_id: PropTypes.number.isRequired,
-        facility: PropTypes.string.isRequired,
-        medicine: PropTypes.string.isRequired,
-        p_stockout_7: PropTypes.number,
-        p_stockout_14: PropTypes.number,
-        days_of_stock: PropTypes.number,
-        stock_p50: PropTypes.arrayOf(PropTypes.number),
-      }),
-    ).isRequired,
-    facilities: PropTypes.arrayOf(mapFacilityShape).isRequired,
-    routes_proposed: PropTypes.arrayOf(routeShape).isRequired,
-    recommendations: PropTypes.arrayOf(recommendationShape).isRequired,
-  }).isRequired,
-  go: PropTypes.func.isRequired,
 }

@@ -1,57 +1,57 @@
-import PropTypes from 'prop-types'
 import { Bar, CartesianGrid, ComposedChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { pct } from '../api'
 import { axisTick, COMPACT_MARGIN, GRID_STROKE, SERIES_COLORS, TOOLTIP_STYLE } from '../chartTheme'
+import type { Accuracy } from '../types'
 import { Table } from './ui'
 
 /** Forecast accuracy audit: gap to the noise floor, interval coverage and stockout-probability calibration. */
-export default function ForecastAccuracy({ accuracy: a }) {
-  const cal = a.stockout_calibration
+export default function ForecastAccuracy({ accuracy }: { accuracy: Accuracy }) {
+  const calibration = accuracy.stockout_calibration
   return (
     <div className="acc">
       <dl className="acc-stats">
         <div>
           <dt>Gap to noise floor</dt>
           <dd>
-            <strong>{pct(a.gap_to_floor)}</strong>
+            <strong>{pct(accuracy.gap_to_floor)}</strong>
             <small>
-              WAPE {pct(a.champion_wape)} vs best possible {pct(a.noise_floor_wape)}
+              WAPE {pct(accuracy.champion_wape)} vs best possible {pct(accuracy.noise_floor_wape)}
             </small>
           </dd>
         </div>
         <div>
           <dt>80% interval coverage</dt>
           <dd>
-            <strong>{pct(a.interval_coverage)}</strong>
+            <strong>{pct(accuracy.interval_coverage)}</strong>
             <small>nominal 80%</small>
           </dd>
         </div>
         <div>
           <dt>Stockout probability skill</dt>
           <dd>
-            <strong>{pct(cal.brier_skill_score)}</strong>
+            <strong>{pct(calibration.brier_skill_score)}</strong>
             <small>
-              Brier {cal.brier} vs {cal.no_skill_brier} no-skill
+              Brier {calibration.brier} vs {calibration.no_skill_brier} no-skill
             </small>
           </dd>
         </div>
       </dl>
-      <h3 className="h5">Are stockout probabilities calibrated? ({cal.cases} held-out cases)</h3>
+      <h3 className="h5">Are stockout probabilities calibrated? ({calibration.cases} held-out cases)</h3>
       <div
         role="img"
         aria-label="Bar chart comparing predicted and observed stockout rates per probability bin; values are in the table below."
       >
         <ResponsiveContainer width="100%" height={150}>
           <ComposedChart
-            data={cal.bins.map((b) => ({
-              r: b.range,
-              Predicted: Math.round(b.predicted * 100),
-              Observed: Math.round(b.observed * 100),
+            data={calibration.bins.map((bin) => ({
+              range: bin.range,
+              Predicted: Math.round(bin.predicted * 100),
+              Observed: Math.round(bin.observed * 100),
             }))}
             margin={COMPACT_MARGIN}
           >
             <CartesianGrid stroke={GRID_STROKE} vertical={false} />
-            <XAxis dataKey="r" tick={axisTick()} />
+            <XAxis dataKey="range" tick={axisTick()} />
             <YAxis tick={axisTick()} unit="%" />
             <Tooltip contentStyle={TOOLTIP_STYLE} />
             <Bar dataKey="Predicted" fill={SERIES_COLORS.predicted} radius={[3, 3, 0, 0]} isAnimationActive={false} />
@@ -66,12 +66,12 @@ export default function ForecastAccuracy({ accuracy: a }) {
           captionHidden={false}
           columns={['Bin', 'Cases', 'Predicted', 'Observed']}
         >
-          {cal.bins.map((b) => (
-            <tr key={b.range}>
-              <th scope="row">{b.range}</th>
-              <td>{b.cases}</td>
-              <td>{pct(b.predicted)}</td>
-              <td>{pct(b.observed)}</td>
+          {calibration.bins.map((bin) => (
+            <tr key={bin.range}>
+              <th scope="row">{bin.range}</th>
+              <td>{bin.cases}</td>
+              <td>{pct(bin.predicted)}</td>
+              <td>{pct(bin.observed)}</td>
             </tr>
           ))}
         </Table>
@@ -82,27 +82,4 @@ export default function ForecastAccuracy({ accuracy: a }) {
       </p>
     </div>
   )
-}
-
-ForecastAccuracy.propTypes = {
-  accuracy: PropTypes.shape({
-    gap_to_floor: PropTypes.number,
-    champion_wape: PropTypes.number,
-    noise_floor_wape: PropTypes.number,
-    interval_coverage: PropTypes.number,
-    stockout_calibration: PropTypes.shape({
-      brier: PropTypes.number,
-      no_skill_brier: PropTypes.number,
-      brier_skill_score: PropTypes.number,
-      cases: PropTypes.number,
-      bins: PropTypes.arrayOf(
-        PropTypes.shape({
-          range: PropTypes.string.isRequired,
-          cases: PropTypes.number,
-          predicted: PropTypes.number,
-          observed: PropTypes.number,
-        }),
-      ).isRequired,
-    }).isRequired,
-  }).isRequired,
 }

@@ -1,6 +1,22 @@
 import { vi } from 'vitest'
+import type {
+  Accuracy,
+  BriefingData,
+  Envelope,
+  MapFacility,
+  MetaData,
+  OverviewData,
+  PolicyResult,
+  Recommendation,
+  RiskRow,
+  SimulationData,
+  UserContext,
+} from '../types'
 
-const envelope = (data, context = { role: 'district', label: 'District supply officer' }) => ({
+const DISTRICT: UserContext = { role: 'district', label: 'District supply officer' }
+
+/** Wrap test data the way every API response is wrapped. */
+export const envelope = <T>(data: T, context: UserContext = DISTRICT): Envelope<T> => ({
   run_id: 1,
   scenario: 'Baseline',
   generated_at: '2026-12-08T10:00:00',
@@ -9,7 +25,7 @@ const envelope = (data, context = { role: 'district', label: 'District supply of
   data,
 })
 
-export const facilities = [
+export const facilities: MapFacility[] = [
   {
     id: 1,
     code: 'WH-1',
@@ -45,7 +61,7 @@ export const facilities = [
   },
 ]
 
-export const transferRec = {
+export const transferRec: Recommendation = {
   id: 'T-AMX500-CHC-2-PHC-3',
   type: 'TRANSFER',
   priority: 1,
@@ -68,10 +84,9 @@ export const transferRec = {
     waste_avoided_value: 498,
     transfer_cost: 654,
   },
-  payload: { from_id: 4, to_id: 7, quantity: 274 },
 }
 
-export const riskRow = {
+export const riskRow: RiskRow = {
   facility_id: 7,
   facility: 'PHC Moti Nagar',
   medicine_id: 1,
@@ -82,16 +97,18 @@ export const riskRow = {
   days_of_stock: 4,
   expected_stockout_date: '2026-12-11',
   stock_p10: Array(30).fill(0),
-  stock_p50: Array.from({ length: 30 }, (_, i) => Math.max(0, 140 - 35 * i)),
+  stock_p50: Array.from({ length: 30 }, (_, day) => Math.max(0, 140 - 35 * day)),
   stock_p90: Array(30).fill(0),
   mean_daily_demand: 35,
-  confidence: 'high',
+  confidence: 'HIGH',
   backtest_wape: 0.31,
   forecast: Array(30).fill(35),
-  drivers: [{ text: 'Usable stock covers 4.0 days at current demand' }],
+  drivers: [{ factor: 'low_cover', weight: 3.5, text: 'Usable stock covers 4.0 days at current demand' }],
 }
 
-export const accuracy = {
+export const accuracy: Accuracy = {
+  champion: 'ma28',
+  interval_nominal: 0.8,
   champion_wape: 0.323,
   noise_floor_wape: 0.307,
   gap_to_floor: 0.054,
@@ -108,7 +125,7 @@ export const accuracy = {
   },
 }
 
-const policy = (policy, days, extra = {}) => ({
+const policy = (policy: string, days: number, extra: Partial<PolicyResult> = {}): PolicyResult => ({
   policy,
   expected_stockout_days: days,
   expected_unmet_units: days * 10,
@@ -123,7 +140,7 @@ const policy = (policy, days, extra = {}) => ({
   ...extra,
 })
 
-export const simulation = {
+export const simulation: SimulationData = {
   scenario: 'ORS outbreak',
   note: 'Simulated estimates over the 14-day crisis window.',
   policies: [
@@ -133,16 +150,49 @@ export const simulation = {
     policy('Combined (recommended)', 1.8, { cost: 6514, transfers: 3, emergency_orders: 1 }),
   ],
   top_risks: [
-    { facility: 'PHC Moti Nagar', medicine: 'Amoxicillin 500 mg capsule', days_of_stock: 4, p_stockout_7: 1 },
+    {
+      facility: riskRow.facility,
+      medicine: riskRow.medicine,
+      p_stockout_7: riskRow.p_stockout_7,
+      p_stockout_14: riskRow.p_stockout_14,
+      days_of_stock: riskRow.days_of_stock,
+      mean_daily_demand: riskRow.mean_daily_demand,
+    },
   ],
   transfers: [],
 }
 
-export const routes = {
-  '/api/meta': () =>
-    envelope({ facilities, medicines: [{ code: 'AMX500', category: 'Antibiotic' }], suppliers: [], events: [] }),
+const metaData: MetaData = {
+  facilities: facilities.map((facility) => ({
+    ...facility,
+    demand_mult: facility.type === 'WAREHOUSE' ? 0 : 1,
+    has_cold_chain: 1,
+  })),
+  medicines: [
+    {
+      id: 1,
+      code: 'AMX500',
+      name: 'Amoxicillin 500 mg capsule',
+      category: 'Antibiotic',
+      unit_cost: 2.1,
+      ven: 'V',
+      pack_size: 100,
+      cold_chain: 0,
+    },
+  ],
+  champion: 'ma28',
+  seed: 42,
+  disclaimer: 'Decision-support prototype on simulated data.',
+}
+
+/** A fake API response: the JSON body, plus an HTTP status for error cases (default 200). */
+export type FakeResponse = object & { __status?: number }
+export type Handler = (url: string, options: RequestInit) => FakeResponse
+
+export const routes: Record<string, Handler> = {
+  '/api/meta': () => envelope(metaData),
   '/api/briefing': (url) =>
-    envelope({
+    envelope<BriefingData>({
       role: url.includes('facility=') ? 'In-charge, CHC Kheda' : 'District supply officer',
       headline: '1 medicine(s) at the district are likely to run out within 7 days.',
       actions: [
@@ -165,7 +215,7 @@ export const routes = {
       watch_list: [],
     }),
   '/api/overview': () =>
-    envelope({
+    envelope<OverviewData>({
       kpis: {
         medicines_tracked: 12,
         facilities: 9,
@@ -187,19 +237,28 @@ export const routes = {
   '/api/audit': () => envelope({ rows: [] }),
 }
 
+/** Build a minimal fetch Response carrying a JSON body. */
+export const jsonResponse = (body: unknown, status = 200, statusText = 'OK'): Response =>
+  new Response(JSON.stringify(body), { status, statusText, headers: { 'Content-Type': 'application/json' } })
+
+export interface RecordedCall {
+  url: string
+  options: RequestInit
+}
+
 /** Replace window.fetch with a router over the fixtures above; records every requested URL. */
-export function mockFetch(extra = {}) {
-  const table = { ...routes, ...extra }
-  const calls = []
-  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options = {}) => {
+export function mockFetch(extra: Record<string, Handler> = {}): RecordedCall[] {
+  const table: Record<string, Handler> = { ...routes, ...extra }
+  const paths = Object.keys(table).sort((left, right) => right.length - left.length)
+  const calls: RecordedCall[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input: RequestInfo | URL, options: RequestInit = {}) => {
+    const url = input instanceof Request ? input.url : input.toString()
     calls.push({ url, options })
-    const path = Object.keys(table)
-      .sort((a, b) => b.length - a.length)
-      .find((p) => url.startsWith(p))
-    if (!path) return { ok: false, status: 404, statusText: 'Not found', json: async () => ({ detail: 'not found' }) }
-    const body = table[path](url, options)
-    const status = body?.__status || 200
-    return { ok: status < 400, status, statusText: 'x', json: async () => body }
+    const path = paths.find((prefix) => url.startsWith(prefix))
+    const handler = path === undefined ? undefined : table[path]
+    if (!handler) return Promise.resolve(jsonResponse({ detail: 'not found' }, 404, 'Not found'))
+    const body = handler(url, options)
+    return Promise.resolve(jsonResponse(body, body.__status ?? 200))
   })
   return calls
 }

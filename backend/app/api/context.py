@@ -10,6 +10,7 @@ from typing import Annotated
 
 from fastapi import HTTPException, Query
 
+from ..engines.types import Record
 from ..state import get_state
 from .serialize import lookups
 
@@ -20,7 +21,7 @@ FacilityCode = Annotated[
 DISTRICT = dict(role="district", label="District supply officer", facility_id=None)
 
 
-def resolve_context(facility: str | None) -> dict:
+def resolve_context(facility: str | None) -> Record:
     """Turn an optional facility code into a user context. Unknown codes are a 404, not a silent fallback."""
     if not facility:
         return dict(DISTRICT)
@@ -43,44 +44,46 @@ def _short(name: str) -> str:
     return name.split(" ", maxsplit=1)[0]
 
 
-def your_action(rec: dict, ctx: dict) -> str:
+def your_action(rec: Record, ctx: Record) -> str:
     """Phrase a recommendation as a specific next step for the person viewing it."""
-    fac, med = lookups()
-    f = ctx.get("facility_id")
-    p = rec.get("payload", {})
-    medicine = _short(med.loc[rec["medicine_id"]]["name"])
+    facilities, medicines = lookups()
+    viewer = ctx.get("facility_id")
+    payload = rec.get("payload", {})
+    medicine = _short(medicines.loc[rec["medicine_id"]]["name"])
     if rec["type"] == "TRANSFER":
-        src, dst, qty = fac.loc[p["from_id"]]["name"], fac.loc[p["to_id"]]["name"], p["quantity"]
-        if f == p["from_id"]:
+        donor = facilities.loc[payload["from_id"]]["name"]
+        recipient = facilities.loc[payload["to_id"]]["name"]
+        qty = payload["quantity"]
+        if viewer == payload["from_id"]:
             return (
-                f"Pack and dispatch {qty} units of {medicine} to {dst}; "
-                f"you keep at least {p['donor_reserve']} units in reserve."
+                f"Pack and dispatch {qty} units of {medicine} to {recipient}; "
+                f"you keep at least {payload['donor_reserve']} units in reserve."
             )
-        if f == p["to_id"]:
+        if viewer == payload["to_id"]:
             return (
-                f"Expect {qty} units of {medicine} from {src} in about {p['eta_hours']:.1f} h; "
+                f"Expect {qty} units of {medicine} from {donor} in about {payload['eta_hours']:.1f} h; "
                 "dispense the earliest-expiring batch first."
             )
-        return f"Approve moving {qty} units of {medicine} from {src} to {dst}, then notify both facilities."
+        return f"Approve moving {qty} units of {medicine} from {donor} to {recipient}, then notify both facilities."
     if rec["type"] == "EMERGENCY_PROCURE":
-        where = fac.loc[p["facility_id"]]["name"]
-        if f is None:
-            return f"Raise the emergency order for {p['quantity']} units of {medicine} for {where} today."
-        return f"Confirm the emergency order of {p['quantity']} units of {medicine} and prepare storage."
+        where = facilities.loc[payload["facility_id"]]["name"]
+        if viewer is None:
+            return f"Raise the emergency order for {payload['quantity']} units of {medicine} for {where} today."
+        return f"Confirm the emergency order of {payload['quantity']} units of {medicine} and prepare storage."
     if rec["type"] == "EXPIRY_ACTION":
-        where = fac.loc[rec["facility_ids"][0]]["name"]
+        where = facilities.loc[rec["facility_ids"][0]]["name"]
         return f"Use the expiring {medicine} batch at {where} first, or offer it to nearby facilities."
-    return rec.get("action", "")
+    return str(rec.get("action", ""))
 
 
-def may_decide(rec: dict, ctx: dict) -> bool:
+def may_decide(rec: Record, ctx: Record) -> bool:
     """A facility in-charge may only decide on recommendations that involve their own facility."""
     return ctx.get("facility_id") is None or ctx["facility_id"] in rec["facility_ids"]
 
 
-def scoped_recommendations(ctx: dict) -> list[dict]:
+def scoped_recommendations(ctx: Record) -> list[Record]:
     """Recommendations visible in this context, each with a personalised next step."""
     recs = get_state().run["recommendations"]
     if ctx.get("facility_id") is not None:
-        recs = [r for r in recs if ctx["facility_id"] in r["facility_ids"]]
-    return [r | dict(your_action=your_action(r, ctx)) for r in recs]
+        recs = [rec for rec in recs if ctx["facility_id"] in rec["facility_ids"]]
+    return [rec | dict(your_action=your_action(rec, ctx)) for rec in recs]

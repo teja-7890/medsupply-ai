@@ -27,11 +27,14 @@ Objective (minimise)
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
+
+from .types import Key, Record
+
+Routes = dict[Key, Record]  # (from_id, to_id) -> distance_km, travel_hours, cost_per_unit, fixed_cost, cold_chain
 
 Z90 = 1.2816  # one-sided 90% normal quantile
 COVER_DAYS = 14  # transfers aim to give recipients this many days of p90 cover
@@ -56,11 +59,25 @@ class _Candidate:
 
     donor: int
     recipient: int
-    batch: dict
+    batch: Record
     cap: int
     consumable: int
-    route: dict
+    route: Record
     cost: float
+
+
+@dataclass
+class _Layout:
+    """Column of every decision variable: x per candidate move, then y per trip, then s per recipient."""
+
+    n_moves: int
+    trip_column: dict[tuple[int, int], int]
+    slack_column: dict[int, int]
+
+    @property
+    def width(self) -> int:
+        """Total number of decision variables."""
+        return self.n_moves + len(self.trip_column) + len(self.slack_column)
 
 
 @dataclass
@@ -68,9 +85,9 @@ class _Rows:
     """Linear constraint rows lo <= A x <= hi, built up one row at a time."""
 
     width: int
-    rows: list = field(default_factory=list)
-    lo: list = field(default_factory=list)
-    hi: list = field(default_factory=list)
+    rows: list[np.ndarray] = field(default_factory=list)
+    lo: list[float] = field(default_factory=list)
+    hi: list[float] = field(default_factory=list)
 
     def add(self, row: np.ndarray, low: float, high: float) -> None:
         """Append one row with its bounds."""
@@ -78,156 +95,216 @@ class _Rows:
         self.lo.append(low)
         self.hi.append(high)
 
-    def indicator(self, cands: list[_Candidate], keep: Callable[[_Candidate], bool]) -> np.ndarray:
-        """A row with 1 for every candidate where keep(candidate) is true."""
+    def indicator(self, mask: list[bool]) -> np.ndarray:
+        """A full-width row with 1 for every candidate variable where `mask` is true (0 elsewhere)."""
         row = np.zeros(self.width)
-        for k, v in enumerate(cands):
-            if keep(v):
-                row[k] = 1
+        row[: len(mask)] = mask
         return row
 
 
-def _needs_and_reserves(facs: list[dict]) -> tuple[dict[int, int], dict[int, float]]:
+def _needs_and_reserves(facilities: list[Record]) -> tuple[dict[int, int], dict[int, float]]:
     """Units each facility needs (0 if not at risk) and the reserve each must keep."""
     need: dict[int, int] = {}
     reserve: dict[int, float] = {}
-    for f in facs:
-        if f["is_warehouse"]:
-            reserve[f["id"]] = WAREHOUSE_RESERVE_SHARE * f["usable"]
-            need[f["id"]] = 0
+    for facility in facilities:
+        fid = facility["id"]
+        if facility["is_warehouse"]:
+            reserve[fid] = WAREHOUSE_RESERVE_SHARE * facility["usable"]
+            need[fid] = 0
             continue
-        reserve[f["id"]] = cover_need(f["mu"], f["sd"], RESERVE_DAYS)
-        gap = cover_need(f["mu"], f["sd"], COVER_DAYS) - f["usable"] - f["arrivals_soon"]
-        at_risk = f.get("p_stockout_14", 1.0) >= RECIPIENT_MIN_P14
-        need[f["id"]] = math.ceil(gap) if at_risk and gap >= max(3.0, 2 * f["mu"]) else 0
+        reserve[fid] = cover_need(facility["mu"], facility["sd"], RESERVE_DAYS)
+        gap = cover_need(facility["mu"], facility["sd"], COVER_DAYS) - facility["usable"] - facility["arrivals_soon"]
+        at_risk = facility.get("p_stockout_14", 1.0) >= RECIPIENT_MIN_P14
+        need[fid] = math.ceil(gap) if at_risk and gap >= max(3.0, 2 * facility["mu"]) else 0
     return need, reserve
 
 
-def _candidates(med: dict, donors: list[dict], recipients: list[dict], need: dict, routes: dict) -> list[_Candidate]:
+def _candidates(
+    medicine: Record, donors: list[Record], recipients: list[Record], need: dict[int, int], routes: Routes
+) -> list[_Candidate]:
     """Every feasible (donor, recipient, batch) move, with its upper bound and per-unit cost."""
-    out = []
-    for d in donors:
-        for r in recipients:
-            rt = routes.get((d["id"], r["id"]))
-            if rt is None or (med["cold_chain"] and not rt["cold_chain"]):
+    candidates: list[_Candidate] = []
+    for donor in donors:
+        for recipient in recipients:
+            route = routes.get((donor["id"], recipient["id"]))
+            if route is None or (medicine["cold_chain"] and not route["cold_chain"]):
                 continue
-            travel_days = math.ceil(rt["travel_hours"] / 24.0)
-            for b in d["batches"]:
-                days_left = b["expiry_day"] - travel_days
-                if days_left <= 1 or b["qty"] <= 0:
+            travel_days = math.ceil(route["travel_hours"] / 24.0)
+            for batch in donor["batches"]:
+                days_left = batch["expiry_day"] - travel_days
+                if days_left <= 1 or batch["qty"] <= 0:
                     continue
-                consumable = math.floor(r["mu"] * days_left)
-                cap = min(b["qty"], consumable, need[r["id"]])
+                consumable = math.floor(recipient["mu"] * days_left)
+                cap = min(batch["qty"], consumable, need[recipient["id"]])
                 if cap <= 0:
                     continue
-                cost = rt["cost_per_unit"] + HOURLY_TRANSPORT_COST * rt["travel_hours"]
-                if b["projected_waste"] > 0:
-                    cost -= RESCUE_SHARE * med["unit_cost"]
-                out.append(_Candidate(d["id"], r["id"], b, cap, consumable, rt, cost))
-    return out
+                cost = route["cost_per_unit"] + HOURLY_TRANSPORT_COST * route["travel_hours"]
+                if batch["projected_waste"] > 0:
+                    cost -= RESCUE_SHARE * medicine["unit_cost"]
+                candidates.append(_Candidate(donor["id"], recipient["id"], batch, cap, consumable, route, cost))
+    return candidates
+
+
+def _layout(candidates: list[_Candidate], recipients: list[Record]) -> _Layout:
+    """Assign a column to every move, every donor -> recipient trip and every recipient's shortfall."""
+    pairs = sorted({(move.donor, move.recipient) for move in candidates})
+    n_moves, n_trips = len(candidates), len(pairs)
+    return _Layout(
+        n_moves=n_moves,
+        trip_column={pair: n_moves + index for index, pair in enumerate(pairs)},
+        slack_column={recipient["id"]: n_moves + n_trips + index for index, recipient in enumerate(recipients)},
+    )
+
+
+def _objective(medicine: Record, candidates: list[_Candidate], routes: Routes, layout: _Layout) -> np.ndarray:
+    """Cost of every variable: moves and trips cost money; unmet need costs far more."""
+    objective = np.zeros(layout.width)
+    objective[: layout.n_moves] = [move.cost for move in candidates]
+    for pair, column in layout.trip_column.items():
+        objective[column] = routes[pair]["fixed_cost"]
+    shortage_penalty = VEN_WEIGHT.get(medicine["ven"], 10.0) * max(5.0, medicine["unit_cost"])
+    for column in layout.slack_column.values():
+        objective[column] = shortage_penalty
+    return objective
 
 
 def _constraints(
-    cands: list[_Candidate],
-    donors: list[dict],
-    recipients: list[dict],
+    candidates: list[_Candidate],
+    donors: list[Record],
+    recipients: list[Record],
     need: dict[int, int],
     reserve: dict[int, float],
-    width: int,
-    trip_index: dict[tuple[int, int], int],
-    slack_index: dict[int, int],
+    layout: _Layout,
 ) -> tuple[_Rows, dict[int, int]]:
     """Build every constraint row; also return how much each donor may release."""
-    rows = _Rows(width)
-    for bid in {v.batch["id"] for v in cands}:  # batch limits
-        qty = next(v.batch["qty"] for v in cands if v.batch["id"] == bid)
-        rows.add(rows.indicator(cands, lambda v, bid=bid: v.batch["id"] == bid), -np.inf, qty)
+    rows = _Rows(layout.width)
+    for batch_id in {move.batch["id"] for move in candidates}:  # batch limits
+        qty = next(move.batch["qty"] for move in candidates if move.batch["id"] == batch_id)
+        rows.add(rows.indicator([move.batch["id"] == batch_id for move in candidates]), -np.inf, qty)
     available: dict[int, int] = {}
-    for d in donors:  # donor reserve
-        row = rows.indicator(cands, lambda v, d=d: v.donor == d["id"])
+    for donor in donors:  # donor reserve
+        row = rows.indicator([move.donor == donor["id"] for move in candidates])
         if row.any():
-            available[d["id"]] = math.floor(d["usable"] - reserve[d["id"]])
-            rows.add(row, -np.inf, available[d["id"]])
-    for r in recipients:  # coverage (with slack) and no overstock
-        row = rows.indicator(cands, lambda v, r=r: v.recipient == r["id"])
+            available[donor["id"]] = math.floor(donor["usable"] - reserve[donor["id"]])
+            rows.add(row, -np.inf, available[donor["id"]])
+    for recipient in recipients:  # coverage (with slack) and no overstock
+        row = rows.indicator([move.recipient == recipient["id"] for move in candidates])
         cover = row.copy()
-        cover[slack_index[r["id"]]] = 1
-        rows.add(cover, need[r["id"]], np.inf)
-        rows.add(row, -np.inf, need[r["id"]])
-    for pair, yk in trip_index.items():  # trip linking: a trip is either unused or carries a worthwhile load
-        row = rows.indicator(cands, lambda v, pair=pair: (v.donor, v.recipient) == pair)
+        cover[layout.slack_column[recipient["id"]]] = 1
+        rows.add(cover, need[recipient["id"]], np.inf)
+        rows.add(row, -np.inf, need[recipient["id"]])
+    for pair, column in layout.trip_column.items():  # trip linking: a trip is unused or carries a worthwhile load
+        row = rows.indicator([(move.donor, move.recipient) == pair for move in candidates])
         upper, lower = row.copy(), row.copy()
-        upper[yk] = -need[pair[1]]
-        lower[yk] = -min(MIN_TRIP_UNITS, need[pair[1]])
+        upper[column] = -need[pair[1]]
+        lower[column] = -min(MIN_TRIP_UNITS, need[pair[1]])
         rows.add(upper, -np.inf, 0)
         rows.add(lower, 0, np.inf)
     return rows, available
 
 
-def _decode(
-    x: np.ndarray, cands: list[_Candidate], available: dict[int, int], reserve: dict[int, float]
-) -> tuple[list[dict], list[dict]]:
-    """Group the solved quantities into trips and report which constraints were binding."""
-    trips: dict[tuple[int, int], dict] = {}
-    out_by_donor: dict[int, int] = {}
-    binding: list[dict] = []
-    for q, v in zip(np.rint(x[: len(cands)]).astype(int), cands, strict=True):
-        if q <= 0:
-            continue
-        trip = trips.setdefault(
-            (v.donor, v.recipient),
-            dict(
-                from_id=v.donor,
-                to_id=v.recipient,
-                batches=[],
-                quantity=0,
-                distance_km=v.route["distance_km"],
-                travel_hours=v.route["travel_hours"],
-                cost=float(v.route["fixed_cost"]),
-                rescued_units=0,
-            ),
+def _solve(objective: np.ndarray, rows: _Rows, upper: np.ndarray, layout: _Layout) -> tuple[np.ndarray | None, str]:
+    """Run HiGHS on the model.
+
+    Returns:
+        The solution (None if none was found within the time limit) and whether it is proven "optimal" or only
+        "feasible".
+    """
+    n_integer = layout.n_moves + len(layout.trip_column)
+    solved = milp(
+        objective,
+        constraints=LinearConstraint(np.array(rows.rows), rows.lo, rows.hi),
+        integrality=np.concatenate([np.ones(n_integer), np.zeros(len(layout.slack_column))]),
+        bounds=Bounds(np.zeros(layout.width), upper.astype(float)),
+        options=dict(time_limit=SOLVER_TIME_LIMIT_S),
+    )
+    status = "optimal" if solved.status == 0 else "feasible"
+    return (None if solved.x is None else np.asarray(solved.x)), status
+
+
+def _new_trip(move: _Candidate) -> Record:
+    """An empty trip on a move's route; batches and costs are added as they are decoded."""
+    return dict(
+        from_id=move.donor,
+        to_id=move.recipient,
+        batches=[],
+        quantity=0,
+        distance_km=move.route["distance_km"],
+        travel_hours=move.route["travel_hours"],
+        cost=float(move.route["fixed_cost"]),
+        rescued_units=0,
+    )
+
+
+def _reserve_limits(
+    sent_by_donor: dict[int, int], available: dict[int, int], reserve: dict[int, float]
+) -> list[Record]:
+    """Donors that released everything above their reserve: the reserve constraint is binding."""
+    return [
+        dict(
+            kind="donor_reserve",
+            facility_id=donor,
+            detail=f"donor keeps its {RESERVE_DAYS}-day reserve of {math.ceil(reserve[donor])} units; "
+            "no more can be released",
         )
+        for donor, sent in sent_by_donor.items()
+        if donor in available and available[donor] - sent < 1
+    ]
+
+
+def _decode(
+    solution: np.ndarray, candidates: list[_Candidate], available: dict[int, int], reserve: dict[int, float]
+) -> tuple[list[Record], list[Record]]:
+    """Group the solved quantities into trips and report which constraints were binding."""
+    trips: dict[tuple[int, int], Record] = {}
+    sent_by_donor: dict[int, int] = {}
+    binding: list[Record] = []
+    for qty, move in zip(np.rint(solution[: len(candidates)]).astype(int), candidates, strict=True):
+        if qty <= 0:
+            continue
+        trip = trips.setdefault((move.donor, move.recipient), _new_trip(move))
         trip["batches"].append(
             dict(
-                batch_id=v.batch["id"], batch_no=v.batch["batch_no"], quantity=int(q), expiry_day=v.batch["expiry_day"]
+                batch_id=move.batch["id"],
+                batch_no=move.batch["batch_no"],
+                quantity=int(qty),
+                expiry_day=move.batch["expiry_day"],
             )
         )
-        trip["quantity"] += int(q)
-        trip["cost"] += q * v.route["cost_per_unit"]
-        trip["rescued_units"] += min(int(q), v.batch["projected_waste"])
-        out_by_donor[v.donor] = out_by_donor.get(v.donor, 0) + int(q)
-        if q >= v.cap and v.cap == v.consumable and v.consumable < v.batch["qty"]:
-            detail = f"recipient can only use {v.consumable} units of batch {v.batch['batch_no']} before it expires"
-            binding.append(
-                dict(kind="use_before_expiry", facility_id=v.recipient, batch_no=v.batch["batch_no"], detail=detail)
-            )
-    for donor, out in out_by_donor.items():
-        if donor in available and available[donor] - out < 1:
+        trip["quantity"] += int(qty)
+        trip["cost"] += qty * move.route["cost_per_unit"]
+        trip["rescued_units"] += min(int(qty), move.batch["projected_waste"])
+        sent_by_donor[move.donor] = sent_by_donor.get(move.donor, 0) + int(qty)
+        if qty >= move.cap and move.cap == move.consumable and move.consumable < move.batch["qty"]:
             detail = (
-                f"donor keeps its {RESERVE_DAYS}-day reserve of {math.ceil(reserve[donor])} units; "
-                "no more can be released"
+                f"recipient can only use {move.consumable} units of batch {move.batch['batch_no']} before it expires"
             )
-            binding.append(dict(kind="donor_reserve", facility_id=donor, detail=detail))
-    return [dict(t, cost=round(t["cost"], 2)) for t in trips.values()], binding
+            binding.append(
+                dict(
+                    kind="use_before_expiry", facility_id=move.recipient, batch_no=move.batch["batch_no"], detail=detail
+                )
+            )
+    binding += _reserve_limits(sent_by_donor, available, reserve)
+    return [dict(trip, cost=round(trip["cost"], 2)) for trip in trips.values()], binding
 
 
-def solve_medicine(med: dict, facs: list[dict], routes: dict) -> dict:
+def solve_medicine(medicine: Record, facilities: list[Record], routes: Routes) -> Record:
     """Find the cheapest safe set of transfers for one medicine.
 
     Args:
-        med: ``{id, ven, unit_cost, cold_chain}``.
-        facs: one dict per facility with ``id, code, is_warehouse, mu, sd, usable, arrivals_soon,
+        medicine: ``{id, ven, unit_cost, cold_chain}``.
+        facilities: one dict per facility with ``id, code, is_warehouse, mu, sd, usable, arrivals_soon,
             p_stockout_14, has_cold_chain`` and ``batches`` (``id, batch_no, qty, expiry_day, projected_waste``).
         routes: ``{(from_id, to_id): {distance_km, travel_hours, cost_per_unit, fixed_cost, cold_chain}}``.
 
     Returns:
         ``status``, ``trips``, per-facility ``need`` / ``reserve`` / ``shortfall``, and ``binding`` constraints.
     """
-    need, reserve = _needs_and_reserves(facs)
-    recipients = [f for f in facs if need[f["id"]] > 0]
-    donors = [f for f in facs if need[f["id"]] == 0 and f["usable"] - reserve[f["id"]] >= 1]
+    need, reserve = _needs_and_reserves(facilities)
+    recipients = [fac for fac in facilities if need[fac["id"]] > 0]
+    donors = [fac for fac in facilities if need[fac["id"]] == 0 and fac["usable"] - reserve[fac["id"]] >= 1]
     result = dict(
-        medicine_id=med["id"],
+        medicine_id=medicine["id"],
         need=need,
         reserve=reserve,
         trips=[],
@@ -235,49 +312,26 @@ def solve_medicine(med: dict, facs: list[dict], routes: dict) -> dict:
         binding=[],
         status="no_need" if not recipients else "no_donor",
     )
-    unmet = {f["id"]: need[f["id"]] for f in recipients}
+    unmet = {fac["id"]: need[fac["id"]] for fac in recipients}
     if not recipients:
         return result
     if not donors:
         return result | dict(shortfall=unmet)
-    cands = _candidates(med, donors, recipients, need, routes)
-    if not cands:
+    candidates = _candidates(medicine, donors, recipients, need, routes)
+    if not candidates:
         return result | dict(status="infeasible_routes", shortfall=unmet)
 
-    pairs = sorted({(v.donor, v.recipient) for v in cands})
-    nx, ny = len(cands), len(pairs)
-    width = nx + ny + len(recipients)
-    trip_index = {p: nx + k for k, p in enumerate(pairs)}
-    slack_index = {r["id"]: nx + ny + k for k, r in enumerate(recipients)}
-
-    objective = np.zeros(width)
-    objective[:nx] = [v.cost for v in cands]
-    for pair, k in trip_index.items():
-        objective[k] = routes[pair]["fixed_cost"]
-    shortage_penalty = VEN_WEIGHT.get(med["ven"], 10.0) * max(5.0, med["unit_cost"])
-    for r in recipients:
-        objective[slack_index[r["id"]]] = shortage_penalty
-
-    rows, available = _constraints(cands, donors, recipients, need, reserve, width, trip_index, slack_index)
-    upper = np.concatenate([[v.cap for v in cands], np.ones(ny), [need[r["id"]] for r in recipients]])
-    solved = milp(
-        objective,
-        constraints=LinearConstraint(np.array(rows.rows), rows.lo, rows.hi),
-        integrality=np.concatenate([np.ones(nx + ny), np.zeros(len(recipients))]),
-        bounds=Bounds(np.zeros(width), upper.astype(float)),
-        options=dict(time_limit=SOLVER_TIME_LIMIT_S),
+    layout = _layout(candidates, recipients)
+    rows, available = _constraints(candidates, donors, recipients, need, reserve, layout)
+    upper = np.concatenate(
+        [[move.cap for move in candidates], np.ones(len(layout.trip_column)), [need[fac["id"]] for fac in recipients]]
     )
-    if solved.x is None:
+    solution, status = _solve(_objective(medicine, candidates, routes, layout), rows, upper, layout)
+    if solution is None:
         return result | dict(status="solver_failed", shortfall=unmet)
 
-    trips, binding = _decode(solved.x, cands, available, reserve)
+    trips, binding = _decode(solution, candidates, available, reserve)
     shortfall = {
-        r["id"]: math.ceil(solved.x[slack_index[r["id"]]]) for r in recipients if solved.x[slack_index[r["id"]]] > 0.5
+        fid: math.ceil(solution[column]) for fid, column in layout.slack_column.items() if solution[column] > 0.5
     }
-    return result | dict(
-        status="optimal" if solved.status == 0 else "feasible",
-        trips=trips,
-        binding=binding,
-        shortfall=shortfall,
-        available=available,
-    )
+    return result | dict(status=status, trips=trips, binding=binding, shortfall=shortfall, available=available)

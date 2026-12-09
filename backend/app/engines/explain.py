@@ -7,135 +7,168 @@ what is happening, why, who is affected, what to do, what happens if nothing is 
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
 import pandas as pd
 
-Names = dict[str, pd.DataFrame]  # {"fac": facilities by id, "med": medicines by id}
+from .types import Record
+
 ENGINE_LABEL = "Rule-based explanation generated from computed values (no LLM)"
+MAX_REASONS = 3  # computed drivers quoted in "why"
 
 
-def _pct(p: float) -> str:
-    return f"{p * 100:.0f}%"
+@dataclass(frozen=True)
+class Names:
+    """Lookup tables for display names: facilities and medicines, each indexed by id."""
+
+    facilities: pd.DataFrame
+    medicines: pd.DataFrame
 
 
-def _risk_row(risk: pd.DataFrame, f: int, m: int) -> pd.Series | None:
-    r = risk[(risk.facility_id == f) & (risk.medicine_id == m)]
-    return r.iloc[0] if not r.empty else None
+def _pct(probability: float) -> str:
+    return f"{probability * 100:.0f}%"
 
 
-def explain_transfer(t: dict, risk: pd.DataFrame, names: Names, as_of: date) -> dict[str, Any]:
-    """Six-question explanation of an optimizer transfer, as a TRANSFER recommendation."""
-    fac, med = names["fac"], names["med"]
-    m = med.loc[t["medicine_id"]]
-    src, dst = fac.loc[t["from_id"]], fac.loc[t["to_id"]]
-    rr = _risk_row(risk, t["to_id"], t["medicine_id"])
-    why = [d["text"] for d in (rr.drivers if rr is not None else [])][:3]
-    if t["rescued_units"]:
-        why.append(f"{src['name']} holds {t['rescued_units']} units it is projected not to use before expiry")
-    bind = "; ".join(b["detail"] for b in t["binding"]) or "no constraint is binding; the full need is covered"
-    stockout = rr.expected_stockout_date if rr is not None and rr.expected_stockout_date else "beyond 30 days"
-    batches = ", ".join(f"{b['batch_no']} ({b['quantity']} units, expires {b['expiry_date']})" for b in t["batches"])
+def _risk_row(risk: pd.DataFrame, facility_id: int, medicine_id: int) -> pd.Series | None:
+    rows = risk[(risk.facility_id == facility_id) & (risk.medicine_id == medicine_id)]
+    return rows.iloc[0] if not rows.empty else None
+
+
+def _top_reasons(risk_row: pd.Series | None) -> list[str]:
+    """The strongest computed drivers of a series' stockout risk, as sentences."""
+    drivers = risk_row.drivers if risk_row is not None else []
+    return [driver["text"] for driver in drivers][:MAX_REASONS]
+
+
+def _transfer_impact(transfer: Record) -> Record:
+    """Before/after risk for recipient and donor, waste avoided and cost."""
     return dict(
-        id=t["id"],
+        recipient_p7=[transfer["recipient_p7_before"], transfer["recipient_p7_after"]],
+        recipient_p30=[transfer["recipient_p30_before"], transfer["recipient_p30_after"]],
+        donor_p14=[transfer["donor_p14_before"], transfer["donor_p14_after"]],
+        donor_p30=[transfer["donor_p30_before"], transfer["donor_p30_after"]],
+        waste_avoided_units=transfer["rescued_units"],
+        waste_avoided_value=transfer["rescued_value"],
+        transfer_cost=transfer["cost"],
+    )
+
+
+def explain_transfer(transfer: Record, risk: pd.DataFrame, names: Names, as_of: date) -> dict[str, Any]:
+    """Six-question explanation of an optimizer transfer, as a TRANSFER recommendation."""
+    medicine = names.medicines.loc[transfer["medicine_id"]]
+    donor, recipient = names.facilities.loc[transfer["from_id"]], names.facilities.loc[transfer["to_id"]]
+    risk_row = _risk_row(risk, transfer["to_id"], transfer["medicine_id"])
+    why = _top_reasons(risk_row)
+    if transfer["rescued_units"]:
+        why.append(f"{donor['name']} holds {transfer['rescued_units']} units it is projected not to use before expiry")
+    binding = (
+        "; ".join(limit["detail"] for limit in transfer["binding"])
+        or "no constraint is binding; the full need is covered"
+    )
+    stockout = (
+        risk_row.expected_stockout_date
+        if risk_row is not None and risk_row.expected_stockout_date
+        else "beyond 30 days"
+    )
+    batches = ", ".join(
+        f"{batch['batch_no']} ({batch['quantity']} units, expires {batch['expiry_date']})"
+        for batch in transfer["batches"]
+    )
+    wasted = (
+        f" {transfer['rescued_units']} units at {donor['name']} expire unused (INR {transfer['rescued_value']:,.0f})."
+        if transfer["rescued_units"]
+        else ""
+    )
+    return dict(
+        id=transfer["id"],
         type="TRANSFER",
-        priority=1 if t["recipient_p7_before"] >= 0.5 else 2,
-        title=f"Transfer {t['quantity']} units of {m['name']} from {src['name']} to {dst['name']}",
-        medicine_id=t["medicine_id"],
-        facility_ids=[t["from_id"], t["to_id"]],
-        what=f"{m['name']} at {dst['name']} has a {_pct(t['recipient_p7_before'])} chance of stocking out "
-        f"within 7 days "
-        f"({rr.days_of_stock if rr is not None else '?'} days of usable stock).",
+        priority=1 if transfer["recipient_p7_before"] >= 0.5 else 2,
+        title=f"Transfer {transfer['quantity']} units of {medicine['name']} "
+        f"from {donor['name']} to {recipient['name']}",
+        medicine_id=transfer["medicine_id"],
+        facility_ids=[transfer["from_id"], transfer["to_id"]],
+        what=f"{medicine['name']} at {recipient['name']} has a {_pct(transfer['recipient_p7_before'])} chance of "
+        f"stocking out within 7 days "
+        f"({risk_row.days_of_stock if risk_row is not None else '?'} days of usable stock).",
         why=why,
-        affected=[dst["name"] + " (shortage risk)", src["name"] + " (donor)"],
-        action=f"Transfer {t['quantity']} units [{batches}] from {src['name']} to {dst['name']}: "
-        f"{t['distance_km']} km, ETA {t['eta_hours']:.1f} h, cost INR {t['cost']:,.0f}.",
-        if_no_action=f"Expected stockout at {dst['name']} on {stockout}; P(stockout in 30 days) = "
-        f"{_pct(t['recipient_p30_before'])}."
-        + (
-            f" {t['rescued_units']} units at {src['name']} expire unused (INR {t['rescued_value']:,.0f})."
-            if t["rescued_units"]
-            else ""
-        ),
-        impact=dict(
-            recipient_p7=[t["recipient_p7_before"], t["recipient_p7_after"]],
-            recipient_p30=[t["recipient_p30_before"], t["recipient_p30_after"]],
-            donor_p14=[t["donor_p14_before"], t["donor_p14_after"]],
-            donor_p30=[t["donor_p30_before"], t["donor_p30_after"]],
-            waste_avoided_units=t["rescued_units"],
-            waste_avoided_value=t["rescued_value"],
-            transfer_cost=t["cost"],
-        ),
-        constraints=bind
+        affected=[recipient["name"] + " (shortage risk)", donor["name"] + " (donor)"],
+        action=f"Transfer {transfer['quantity']} units [{batches}] from {donor['name']} to {recipient['name']}: "
+        f"{transfer['distance_km']} km, ETA {transfer['eta_hours']:.1f} h, cost INR {transfer['cost']:,.0f}.",
+        if_no_action=f"Expected stockout at {recipient['name']} on {stockout}; P(stockout in 30 days) = "
+        f"{_pct(transfer['recipient_p30_before'])}." + wasted,
+        impact=_transfer_impact(transfer),
+        constraints=binding
         + ". The donor's 14-day reserve is protected; its routine reorder is raised in the procurement plan.",
         engine=ENGINE_LABEL,
-        payload=t,
+        payload=transfer,
     )
 
 
-def explain_procurement(p: dict, risk: pd.DataFrame, names: Names, as_of: date) -> dict[str, Any]:
+def explain_procurement(order: Record, risk: pd.DataFrame, names: Names, as_of: date) -> dict[str, Any]:
     """Six-question explanation of an urgent purchase order, as an ORDER recommendation."""
-    fac, med = names["fac"], names["med"]
-    m = med.loc[p["medicine_id"]]
-    f = fac.loc[p["facility_id"]]
-    rr = _risk_row(risk, p["facility_id"], p["medicine_id"])
-    why = [d["text"] for d in (rr.drivers if rr is not None else [])][:3]
-    if p.get("transfer_block"):
-        why.append(p["transfer_block"])
-    elif p["inbound_transfers"]:
-        why.append(f"Redistribution covers only {p['inbound_transfers']} units; no donor can release more")
+    medicine = names.medicines.loc[order["medicine_id"]]
+    facility = names.facilities.loc[order["facility_id"]]
+    risk_row = _risk_row(risk, order["facility_id"], order["medicine_id"])
+    why = _top_reasons(risk_row)
+    if order.get("transfer_block"):
+        why.append(order["transfer_block"])
+    elif order["inbound_transfers"]:
+        why.append(f"Redistribution covers only {order['inbound_transfers']} units; no donor can release more")
     else:
         why.append("No facility has surplus that can be transferred without breaking its own reserve")
+    if_no_action = (
+        f"Expected stockout on {risk_row.expected_stockout_date or 'within the horizon'}; "
+        f"expected unmet demand {risk_row.expected_unmet:.0f} units over 30 days."
+        if risk_row is not None
+        else ""
+    )
     return dict(
-        id=f"P-{m['code']}-{f['code']}",
+        id=f"P-{medicine['code']}-{facility['code']}",
         type="EMERGENCY_PROCURE",
         priority=1,
-        title=f"Emergency order: {p['quantity']} units of {m['name']} for {f['name']}",
-        medicine_id=p["medicine_id"],
-        facility_ids=[p["facility_id"]],
-        what=f"{m['name']} at {f['name']} has a {_pct(p['p_stockout_before_delivery'])} chance of stocking out "
-        f"before a regular order could arrive.",
+        title=f"Emergency order: {order['quantity']} units of {medicine['name']} for {facility['name']}",
+        medicine_id=order["medicine_id"],
+        facility_ids=[order["facility_id"]],
+        what=f"{medicine['name']} at {facility['name']} has a {_pct(order['p_stockout_before_delivery'])} chance "
+        f"of stocking out before a regular order could arrive.",
         why=why,
-        affected=[f["name"]],
-        action=f"Order {p['quantity']} units from {p['supplier']} (lead time {p['lead_days']:.0f} days), "
-        f"INR {p['cost']:,.0f} incl. INR {p['premium']:,.0f} emergency premium.",
-        if_no_action=f"Expected stockout on {rr.expected_stockout_date or 'within the horizon'}; "
-        f"expected unmet demand {rr.expected_unmet:.0f} units over 30 days."
-        if rr is not None
-        else "",
-        impact=dict(order_cost=p["cost"], premium=p["premium"], quantity=p["quantity"]),
-        constraints=f"Reorder point {p['reorder_point']}, order-up-to {p['order_up_to']}, "
-        f"service level {p['service_level']:.0%} ({m['ven']} class)",
+        affected=[facility["name"]],
+        action=f"Order {order['quantity']} units from {order['supplier']} (lead time {order['lead_days']:.0f} days), "
+        f"INR {order['cost']:,.0f} incl. INR {order['premium']:,.0f} emergency premium.",
+        if_no_action=if_no_action,
+        impact=dict(order_cost=order["cost"], premium=order["premium"], quantity=order["quantity"]),
+        constraints=f"Reorder point {order['reorder_point']}, order-up-to {order['order_up_to']}, "
+        f"service level {order['service_level']:.0%} ({medicine['ven']} class)",
         engine=ENGINE_LABEL,
-        payload=p,
+        payload=order,
     )
 
 
-def explain_expiry(b: Any, names: Names, as_of: date) -> dict[str, Any]:
-    """Six-question explanation for a batch projected to expire unused (`b` is an expiry-table row tuple)."""
-    fac, med = names["fac"], names["med"]
-    m = med.loc[b.medicine_id]
-    f = fac.loc[b.facility_id]
+def explain_expiry(batch: Any, names: Names, as_of: date) -> dict[str, Any]:
+    """Six-question explanation for a batch projected to expire unused (`batch` is an expiry-table row tuple)."""
+    medicine = names.medicines.loc[batch.medicine_id]
+    facility = names.facilities.loc[batch.facility_id]
     return dict(
-        id=f"E-{b.batch_no}",
+        id=f"E-{batch.batch_no}",
         type="EXPIRY_ACTION",
         priority=3,
-        title=f"{int(b.projected_waste)} units of {m['name']} at {f['name']} will expire unused",
-        medicine_id=int(b.medicine_id),
-        facility_ids=[int(b.facility_id)],
-        what=f"Batch {b.batch_no} ({int(b.quantity)} units) expires on {b.expiry_date.isoformat()} "
-        f"({int(b.days_to_expiry)} days).",
+        title=f"{int(batch.projected_waste)} units of {medicine['name']} at {facility['name']} will expire unused",
+        medicine_id=int(batch.medicine_id),
+        facility_ids=[int(batch.facility_id)],
+        what=f"Batch {batch.batch_no} ({int(batch.quantity)} units) expires on {batch.expiry_date.isoformat()} "
+        f"({int(batch.days_to_expiry)} days).",
         why=[
-            f"At forecast demand only {int(b.projected_use)} units will be used first-expiry-first-out "
+            f"At forecast demand only {int(batch.projected_use)} units will be used first-expiry-first-out "
             "before that date",
             "No facility currently has a shortage this batch could cover before expiry",
         ],
-        affected=[f["name"]],
+        affected=[facility["name"]],
         action="Dispense this batch first (FEFO), offer it to facilities in the network, or arrange supplier return.",
-        if_no_action=f"{int(b.projected_waste)} units wasted, value INR {float(b.waste_value):,.0f}.",
-        impact=dict(waste_units=int(b.projected_waste), waste_value=float(b.waste_value)),
+        if_no_action=f"{int(batch.projected_waste)} units wasted, value INR {float(batch.waste_value):,.0f}.",
+        impact=dict(waste_units=int(batch.projected_waste), waste_value=float(batch.waste_value)),
         constraints="No transfer is feasible: recipients could not consume it before expiry or have no need.",
         engine=ENGINE_LABEL,
-        payload=dict(batch_id=int(b.batch_id)),
+        payload=dict(batch_id=int(batch.batch_id)),
     )

@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from typing import Any, SupportsInt
 
 import numpy as np
 import pandas as pd
@@ -77,7 +78,7 @@ class Dataset:
     consumption: pd.DataFrame
     orders: pd.DataFrame
     routes: pd.DataFrame
-    events: list = field(default_factory=list)
+    events: list[dict[str, str]] = field(default_factory=list)
 
     def copy(self) -> Dataset:
         """Deep-enough copy for scenario overlays: every table is copied, so the original is never mutated."""
@@ -103,173 +104,189 @@ ORDER_COVER_DAYS = 21  # open orders cover three weeks of demand
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance between two points in kilometres."""
-    r = 6371.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp, dl = p2 - p1, math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))
+    earth_radius = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi, d_lambda = phi2 - phi1, math.radians(lon2 - lon1)
+    haversine = math.sin(d_phi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lambda / 2) ** 2
+    return 2 * earth_radius * math.asin(math.sqrt(haversine))
 
 
 def _reference_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Facilities, medicines and suppliers as DataFrames with integer ids."""
-    fac = pd.DataFrame(FACILITIES, columns=["code", "name", "type", "lat", "lon", "demand_mult"])
-    fac.insert(0, "id", range(1, len(fac) + 1))
-    fac["has_cold_chain"] = fac["type"].isin(["WAREHOUSE", "DISTRICT_HOSPITAL", "CHC"]).astype(int)
-    med_cols = ["code", "name", "category", "unit_cost", "ven", "shelf_life_days", "base_daily", "pack_size"]
-    med = pd.DataFrame(MEDICINES, columns=[*med_cols, "cold_chain"])
-    med.insert(0, "id", range(1, len(med) + 1))
-    sup = pd.DataFrame(SUPPLIERS, columns=["id", "name", "lead_mean", "lead_sd", "is_emergency", "price_mult"])
-    return fac, med, sup
+    facilities = pd.DataFrame(FACILITIES, columns=["code", "name", "type", "lat", "lon", "demand_mult"])
+    facilities.insert(0, "id", range(1, len(facilities) + 1))
+    facilities["has_cold_chain"] = facilities["type"].isin(["WAREHOUSE", "DISTRICT_HOSPITAL", "CHC"]).astype(int)
+    medicine_columns = ["code", "name", "category", "unit_cost", "ven", "shelf_life_days", "base_daily", "pack_size"]
+    medicines = pd.DataFrame(MEDICINES, columns=[*medicine_columns, "cold_chain"])
+    medicines.insert(0, "id", range(1, len(medicines) + 1))
+    suppliers = pd.DataFrame(SUPPLIERS, columns=["id", "name", "lead_mean", "lead_sd", "is_emergency", "price_mult"])
+    return facilities, medicines, suppliers
 
 
-def _routes(fac: pd.DataFrame) -> pd.DataFrame:
+def _routes(facilities: pd.DataFrame) -> pd.DataFrame:
     """Every directed facility pair with distance, travel time, cost and cold-chain capability."""
     routes = []
-    for a in fac.itertuples():
-        for b in fac.itertuples():
-            if a.id == b.id:
+    for origin in facilities.itertuples():
+        for destination in facilities.itertuples():
+            if origin.id == destination.id:
                 continue
-            km = round(_haversine_km(a.lat, a.lon, b.lat, b.lon) * ROAD_FACTOR, 1)
+            km = round(_haversine_km(origin.lat, origin.lon, destination.lat, destination.lon) * ROAD_FACTOR, 1)
             routes.append(
                 dict(
-                    from_id=a.id,
-                    to_id=b.id,
+                    from_id=origin.id,
+                    to_id=destination.id,
                     distance_km=km,
                     travel_hours=round(km / SPEED_KMH + 0.5, 2),
                     cost_per_unit=0.15,
                     fixed_cost=round(400 + 14 * km, 0),
-                    cold_chain=int(a.has_cold_chain and b.has_cold_chain),
+                    cold_chain=int(origin.has_cold_chain and destination.has_cold_chain),
                 )
             )
     return pd.DataFrame(routes)
 
 
-def _daily_rate(base: float, t: int, day: date, trend: float, f_code: str, m_code: str, category: str) -> float:
+def _daily_rate(
+    base: float, day_index: int, day: date, trend: float, facility_code: str, medicine_code: str, category: str
+) -> float:
     """True mean demand on one day: weekday profile, trend, seasonal bump and the planted spike."""
-    mu = base * WEEKDAY_FACTOR[day.weekday()] * (1 + trend * t)
-    if category in ("Antibiotic", "Respiratory") and t > HISTORY_DAYS - 60:  # seasonal respiratory bump
-        mu *= 1.1
-    if f_code == "PHC-3" and m_code == "AMX500" and t >= HISTORY_DAYS - 6:  # planted spike
-        mu *= 1.8
-    return mu
+    rate = base * WEEKDAY_FACTOR[day.weekday()] * (1 + trend * day_index)
+    if category in ("Antibiotic", "Respiratory") and day_index > HISTORY_DAYS - 60:  # seasonal respiratory bump
+        rate *= 1.1
+    if facility_code == "PHC-3" and medicine_code == "AMX500" and day_index >= HISTORY_DAYS - 6:  # planted spike
+        rate *= 1.8
+    return float(rate)
 
 
-def _consumption(rng: np.random.Generator, fac: pd.DataFrame, med: pd.DataFrame) -> pd.DataFrame:
+def _consumption(rng: np.random.Generator, facilities: pd.DataFrame, medicines: pd.DataFrame) -> pd.DataFrame:
     """180 days of daily dispensing per facility x medicine (the warehouse does not dispense).
 
     `true_mean` is the generator's hidden demand rate. It is used ONLY to measure the irreducible noise floor in the
     forecast evaluation, never by the forecasting or risk engines.
     """
-    days = [AS_OF - timedelta(days=HISTORY_DAYS - i) for i in range(HISTORY_DAYS)]  # ends yesterday
+    days = [AS_OF - timedelta(days=HISTORY_DAYS - offset) for offset in range(HISTORY_DAYS)]  # ends yesterday
     rows = []
-    for f in fac[fac.demand_mult > 0].itertuples():
-        for m in med.itertuples():
-            base = m.base_daily * f.demand_mult * rng.uniform(0.8, 1.2)
+    for facility in facilities[facilities.demand_mult > 0].itertuples():
+        for medicine in medicines.itertuples():
+            base = medicine.base_daily * facility.demand_mult * rng.uniform(0.8, 1.2)
             trend = rng.uniform(-0.0008, 0.0012)
-            for t, d in enumerate(days):
-                mu = _daily_rate(base, t, d, trend, f.code, m.code, m.category)
-                q = int(rng.negative_binomial(NB_SHAPE, NB_SHAPE / (NB_SHAPE + mu))) if mu > 0 else 0
+            for day_index, day in enumerate(days):
+                rate = _daily_rate(base, day_index, day, trend, facility.code, medicine.code, medicine.category)
+                qty = int(rng.negative_binomial(NB_SHAPE, NB_SHAPE / (NB_SHAPE + rate))) if rate > 0 else 0
                 stocked_out = 0
-                if f.code == "PHC-2" and m.code == "PCM500" and HISTORY_DAYS - 62 <= t < HISTORY_DAYS - 56:
-                    q, stocked_out = 0, 1  # planted censored demand: a stockout two months ago
-                rows.append((f.id, m.id, d, q, stocked_out, mu))
+                planted_stockout = HISTORY_DAYS - 62 <= day_index < HISTORY_DAYS - 56
+                if facility.code == "PHC-2" and medicine.code == "PCM500" and planted_stockout:
+                    qty, stocked_out = 0, 1  # planted censored demand: a stockout two months ago
+                rows.append((facility.id, medicine.id, day, qty, stocked_out, rate))
     return pd.DataFrame(rows, columns=["facility_id", "medicine_id", "date", "qty", "stocked_out", "true_mean"])
 
 
 class _BatchBook:
     """Collects stock batches with sequential ids and batch numbers."""
 
-    def __init__(self, med: pd.DataFrame) -> None:
-        self.med = med.set_index("id")
-        self.rows: list[dict] = []
+    def __init__(self, medicines: pd.DataFrame) -> None:
+        self.medicines = medicines.set_index("id")
+        self.rows: list[dict[str, Any]] = []
         self.next_id = 1
 
-    def add(self, f_id: int, m_id: int, qty: float, expiry_days: int, received_days_ago: int = 30) -> None:
-        mrow = self.med.loc[m_id]
+    def add(
+        self, facility_id: int, medicine_id: int, qty: float, expiry_days: SupportsInt, received_days_ago: int = 30
+    ) -> None:
+        """Append one batch; `expiry_days` counts from the as-of date."""
+        medicine = self.medicines.loc[medicine_id]
         self.rows.append(
             dict(
                 id=self.next_id,
-                facility_id=f_id,
-                medicine_id=m_id,
-                batch_no=f"{mrow.code}-{24000 + self.next_id}",
+                facility_id=facility_id,
+                medicine_id=medicine_id,
+                batch_no=f"{medicine.code}-{24000 + self.next_id}",
                 quantity=int(max(qty, 0)),
                 received_date=AS_OF - timedelta(days=received_days_ago),
                 expiry_date=AS_OF + timedelta(days=int(expiry_days)),
-                unit_cost=float(mrow.unit_cost),
+                unit_cost=float(medicine.unit_cost),
             )
         )
         self.next_id += 1
 
-    def clear(self, f_id: int, m_id: int) -> None:
+    def clear(self, facility_id: int, medicine_id: int) -> None:
         """Remove the generated batches of one facility x medicine before planting a demo case."""
-        self.rows = [b for b in self.rows if (b["facility_id"], b["medicine_id"]) != (f_id, m_id)]
+        self.rows = [
+            batch for batch in self.rows if (batch["facility_id"], batch["medicine_id"]) != (facility_id, medicine_id)
+        ]
 
 
-def _stock(rng: np.random.Generator, fac: pd.DataFrame, med: pd.DataFrame, recent_mean: pd.Series) -> _BatchBook:
+def _stock(
+    rng: np.random.Generator, facilities: pd.DataFrame, medicines: pd.DataFrame, recent_mean: pd.Series
+) -> _BatchBook:
     """Random stock: 1-2 batches per facility x medicine; the warehouse holds district-level stock."""
-    book = _BatchBook(med)
-    for f in fac.itertuples():
-        for m in med.itertuples():
-            if f.code == "WH-1":
-                if m.code == "AMX500":
+    book = _BatchBook(medicines)
+    for facility in facilities.itertuples():
+        for medicine in medicines.itertuples():
+            if facility.code == "WH-1":
+                if medicine.code == "AMX500":
                     continue  # the warehouse is out of amoxicillin, awaiting the delayed delivery
-                district = recent_mean.xs(m.id, level="medicine_id").sum()
+                district = recent_mean.xs(medicine.id, level="medicine_id").sum()
                 cover = rng.uniform(20, 40)
-                book.add(f.id, m.id, district * cover * 0.6, rng.integers(200, 600))
-                book.add(f.id, m.id, district * cover * 0.4, rng.integers(300, 700))
+                book.add(facility.id, medicine.id, district * cover * 0.6, rng.integers(200, 600))
+                book.add(facility.id, medicine.id, district * cover * 0.4, rng.integers(300, 700))
                 continue
             cover = rng.uniform(14, 55)
-            if m.code == "AMX500" and f.code in ("DH-1", "CHC-1"):
+            if medicine.code == "AMX500" and facility.code in ("DH-1", "CHC-1"):
                 cover = rng.uniform(15, 18)  # demo: only CHC-2 has releasable amoxicillin
-            total = recent_mean.get((f.id, m.id), 0) * cover
-            if m.pack_size == 1 or total < 30:
-                book.add(f.id, m.id, math.ceil(total) + 2, rng.integers(120, 500))
+            total = recent_mean.get((facility.id, medicine.id), 0) * cover
+            if medicine.pack_size == 1 or total < 30:
+                book.add(facility.id, medicine.id, math.ceil(total) + 2, rng.integers(120, 500))
             else:
                 share = rng.uniform(0.35, 0.65)
-                book.add(f.id, m.id, total * share, rng.integers(60, 400))
-                book.add(f.id, m.id, total * (1 - share), rng.integers(250, 650))
+                book.add(facility.id, medicine.id, total * share, rng.integers(60, 400))
+                book.add(facility.id, medicine.id, total * (1 - share), rng.integers(250, 650))
     return book
 
 
-def _plant_demo_cases(book: _BatchBook, fid: dict, mid: dict, recent_mean: pd.Series) -> None:
+def _plant_demo_cases(
+    book: _BatchBook, facility_id: dict[str, int], medicine_id: dict[str, int], recent_mean: pd.Series
+) -> None:
     """Overwrite a few stock positions so the demonstration cases described in the module docstring exist."""
-    book.clear(fid["PHC-3"], mid["AMX500"])  # 1: ~4 days of amoxicillin at spiked demand
-    book.add(fid["PHC-3"], mid["AMX500"], 140, 210)
-    book.clear(fid["CHC-2"], mid["AMX500"])  # 2: a batch expiring in 12 days that CHC-2 cannot fully use
-    book.add(fid["CHC-2"], mid["AMX500"], 520, 12, received_days_ago=700)
-    book.add(fid["CHC-2"], mid["AMX500"], 130, 420)
-    book.clear(fid["PHC-5"], mid["ORS"])  # 4: ~6 days of ORS
-    book.add(fid["PHC-5"], mid["ORS"], recent_mean.get((fid["PHC-5"], mid["ORS"]), 16) * 6, 300)
-    book.clear(fid["PHC-2"], mid["INSR"])  # 6: ~3 days of insulin; PHC routes are not cold-chain capable
-    book.add(fid["PHC-2"], mid["INSR"], 1, 200)
-    book.add(fid["DH-1"], mid["OXY10"], 160, 20, received_days_ago=500)  # near-expiry oxytocin at the hospital
+    phc3, chc2, phc5, phc2, dh1 = (facility_id[code] for code in ("PHC-3", "CHC-2", "PHC-5", "PHC-2", "DH-1"))
+    amoxicillin, ors, insulin, oxytocin = (medicine_id[code] for code in ("AMX500", "ORS", "INSR", "OXY10"))
+    book.clear(phc3, amoxicillin)  # 1: ~4 days of amoxicillin at spiked demand
+    book.add(phc3, amoxicillin, 140, 210)
+    book.clear(chc2, amoxicillin)  # 2: a batch expiring in 12 days that CHC-2 cannot fully use
+    book.add(chc2, amoxicillin, 520, 12, received_days_ago=700)
+    book.add(chc2, amoxicillin, 130, 420)
+    book.clear(phc5, ors)  # 4: ~6 days of ORS
+    book.add(phc5, ors, recent_mean.get((phc5, ors), 16) * 6, 300)
+    book.clear(phc2, insulin)  # 6: ~3 days of insulin; PHC routes are not cold-chain capable
+    book.add(phc2, insulin, 1, 200)
+    book.add(dh1, oxytocin, 160, 20, received_days_ago=500)  # near-expiry oxytocin at the hospital
 
 
-def _orders(rng: np.random.Generator, fac: pd.DataFrame, med: pd.DataFrame, recent_mean: pd.Series) -> pd.DataFrame:
+def _orders(
+    rng: np.random.Generator, facilities: pd.DataFrame, medicines: pd.DataFrame, recent_mean: pd.Series
+) -> pd.DataFrame:
     """Open purchase orders: about a quarter of items, plus the planted delayed amoxicillin deliveries."""
-    orders = []
-    for f in fac.itertuples():
-        for m in med.itertuples():
-            if f.code == "PHC-2" and m.code == "INSR":
+    orders: list[dict[str, Any]] = []
+    for facility in facilities.itertuples():
+        for medicine in medicines.itertuples():
+            if facility.code == "PHC-2" and medicine.code == "INSR":
                 continue  # demo case 6 has no order coming
-            planted = m.code == "AMX500" and f.code in ("PHC-3", "WH-1")
+            planted = medicine.code == "AMX500" and facility.code in ("PHC-3", "WH-1")
             if not (rng.random() < 0.25 or planted):
                 continue
             daily = (
-                recent_mean.xs(m.id, level="medicine_id").sum()
-                if f.code == "WH-1"
-                else max(recent_mean.get((f.id, m.id), 20), 1)
+                recent_mean.xs(medicine.id, level="medicine_id").sum()
+                if facility.code == "WH-1"
+                else max(recent_mean.get((facility.id, medicine.id), 20), 1)
             )
-            qty = int(math.ceil(daily * ORDER_COVER_DAYS / m.pack_size) * m.pack_size)
-            supplier, expected, delay = (1 if m.id % 2 == 1 else 2), int(rng.integers(3, 12)), 0
+            qty = int(math.ceil(daily * ORDER_COVER_DAYS / medicine.pack_size) * medicine.pack_size)
+            supplier, expected, delay = (1 if medicine.id % 2 == 1 else 2), int(rng.integers(3, 12)), 0
             if planted:
                 supplier, expected, delay = 1, 3, 10  # demo case 3: MedLife is 10 days late
             orders.append(
                 dict(
                     id=len(orders) + 1,
                     supplier_id=supplier,
-                    facility_id=f.id,
-                    medicine_id=m.id,
+                    facility_id=facility.id,
+                    medicine_id=medicine.id,
                     quantity=qty,
                     order_date=AS_OF - timedelta(days=4),
                     expected_day=expected,
@@ -299,13 +316,24 @@ EVENTS = [
 def generate(seed: int = 42) -> Dataset:
     """Build the whole synthetic district for a seed (same seed, same data)."""
     rng = np.random.default_rng(seed)
-    fac, med, sup = _reference_tables()
-    fid = dict(zip(fac.code, fac.id, strict=True))
-    mid = dict(zip(med.code, med.id, strict=True))
-    cons = _consumption(rng, fac, med)
-    recent_mean = cons[cons.date >= AS_OF - timedelta(days=28)].groupby(["facility_id", "medicine_id"]).qty.mean()
-    book = _stock(rng, fac, med, recent_mean)
-    _plant_demo_cases(book, fid, mid, recent_mean)
+    facilities, medicines, suppliers = _reference_tables()
+    facility_id = dict(zip(facilities.code, facilities.id, strict=True))
+    medicine_id = dict(zip(medicines.code, medicines.id, strict=True))
+    consumption = _consumption(rng, facilities, medicines)
+    last_4_weeks = consumption[consumption.date >= AS_OF - timedelta(days=28)]
+    recent_mean = last_4_weeks.groupby(["facility_id", "medicine_id"]).qty.mean()
+    book = _stock(rng, facilities, medicines, recent_mean)
+    _plant_demo_cases(book, facility_id, medicine_id, recent_mean)
     batches = pd.DataFrame(book.rows).sort_values(["facility_id", "medicine_id", "expiry_date"]).reset_index(drop=True)
-    orders = _orders(rng, fac, med, recent_mean)
-    return Dataset(AS_OF, fac, med, sup, batches, cons, orders, _routes(fac), [dict(e) for e in EVENTS])
+    orders = _orders(rng, facilities, medicines, recent_mean)
+    return Dataset(
+        AS_OF,
+        facilities,
+        medicines,
+        suppliers,
+        batches,
+        consumption,
+        orders,
+        _routes(facilities),
+        [dict(event) for event in EVENTS],
+    )

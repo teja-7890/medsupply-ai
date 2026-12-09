@@ -8,15 +8,9 @@ import { BeforeAfter, Card, DataState, RiskPill, Segmented, Table } from '../com
 import { axeViolations } from './axe'
 import { facilities, mockFetch, transferRec } from './fixtures'
 
-describe('prop types', () => {
-  it('fail the test when a component receives data of the wrong shape', () => {
-    expect(() => render(<RiskPill p="high" />)).toThrow(/Prop type check failed/)
-  })
-})
-
 describe('RiskPill', () => {
   it('never relies on colour alone', () => {
-    render(<RiskPill p={0.82} />)
+    render(<RiskPill probability={0.82} />)
     expect(screen.getByText('82%')).toBeInTheDocument()
     expect(screen.getByText(', high risk')).toHaveClass('sr-only')
   })
@@ -71,7 +65,7 @@ describe('Card, Table and BeforeAfter', () => {
           <tr>
             <td>PHC</td>
             <td>
-              <RiskPill p={0.5} />
+              <RiskPill probability={0.5} />
             </td>
           </tr>
         </Table>
@@ -103,8 +97,15 @@ describe('FacilityMap', () => {
 describe('RecommendationCard', () => {
   it('answers the six questions and shows before/after impact', async () => {
     const { container } = render(<RecommendationCard rec={transferRec} />)
-    for (const q of ['What is happening', 'Why', 'Affected', 'Recommended action', 'If no action', 'Constraints']) {
-      expect(screen.getByText(q)).toBeInTheDocument()
+    for (const question of [
+      'What is happening',
+      'Why',
+      'Affected',
+      'Recommended action',
+      'If no action',
+      'Constraints',
+    ]) {
+      expect(screen.getByText(question)).toBeInTheDocument()
     }
     expect(screen.getByText(/Your next step:/)).toBeInTheDocument()
     expect(
@@ -124,8 +125,9 @@ describe('RecommendationCard', () => {
     render(<RecommendationCard rec={transferRec} onDecided={onDecided} facility="CHC-2" />)
     await userEvent.click(screen.getByRole('button', { name: `Approve: ${transferRec.title}` }))
     expect(await screen.findByText(/now 0%/)).toBeInTheDocument()
-    expect(calls[0].url).toBe(`/api/recommendations/${transferRec.id}/decision`)
-    expect(JSON.parse(calls[0].options.body)).toEqual({ decision: 'approve', facility: 'CHC-2' })
+    const [call] = calls
+    expect(call?.url).toBe(`/api/recommendations/${transferRec.id}/decision`)
+    expect(JSON.parse(call?.options.body as string)).toEqual({ decision: 'approve', facility: 'CHC-2' })
     expect(onDecided).toHaveBeenCalledWith(expect.stringMatching(/^Approved: Transfer 274 units.*now 0%/))
     expect(screen.queryByRole('button', { name: /Approve/ })).not.toBeInTheDocument()
   })

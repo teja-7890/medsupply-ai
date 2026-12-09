@@ -2,13 +2,13 @@ import { AlertTriangle, Download, IndianRupee, Package, ShoppingCart } from 'luc
 import { inr, num, pct, useApi, withContext } from '../api'
 import RecommendationCard from '../components/RecommendationCard'
 import { Badge, Card, DataState, Kpi, Provenance, Table } from '../components/ui'
-import { pagePropTypes } from '../propShapes'
+import type { PageProps, ProcurementData, Recommendation } from '../types'
 
-export default function Procurement({ refreshKey, onChange, facility }) {
-  const p = useApi(withContext('/api/procurement', facility), [refreshKey])
-  const recs = useApi(withContext('/api/recommendations', facility), [refreshKey])
-  const urgent = (recs.data?.rows || []).filter((r) => r.type === 'EMERGENCY_PROCURE')
-  const rows = p.data?.rows || []
+export default function Procurement({ refreshKey, onChange, facility }: PageProps) {
+  const plan = useApi<ProcurementData>(withContext('/api/procurement', facility), refreshKey)
+  const recs = useApi<{ rows: Recommendation[] }>(withContext('/api/recommendations', facility), refreshKey)
+  const urgent = (recs.data?.rows ?? []).filter((rec) => rec.type === 'EMERGENCY_PROCURE')
+  const rows = plan.data?.rows ?? []
   return (
     <>
       <div className="page-head">
@@ -20,19 +20,24 @@ export default function Procurement({ refreshKey, onChange, facility }) {
             shelf life.
           </p>
         </div>
-        <Provenance meta={p.meta} />
+        <Provenance meta={plan.meta} />
       </div>
-      <DataState loading={p.loading} error={p.error} reload={p.reload}>
+      <DataState loading={plan.loading} error={plan.error} reload={plan.reload}>
         <section aria-label="Procurement summary" className="kpis three">
           <Kpi icon={Package} label="Orders recommended" value={rows.length} />
-          <Kpi icon={AlertTriangle} tone="critical" label="Urgent (emergency supplier)" value={p.data?.urgent ?? 0} />
-          <Kpi icon={IndianRupee} tone="ok" label="Total planned spend" value={inr(p.data?.total_cost)} />
+          <Kpi
+            icon={AlertTriangle}
+            tone="critical"
+            label="Urgent (emergency supplier)"
+            value={plan.data?.urgent ?? 0}
+          />
+          <Kpi icon={IndianRupee} tone="ok" label="Total planned spend" value={inr(plan.data?.total_cost)} />
         </section>
         {urgent.length > 0 && (
           <section aria-label="Urgent orders">
             <h2 className="sr-only">Urgent orders</h2>
-            {urgent.map((r) => (
-              <RecommendationCard key={r.id} rec={r} onDecided={onChange} facility={facility} />
+            {urgent.map((rec) => (
+              <RecommendationCard key={rec.id} rec={rec} onDecided={onChange} facility={facility} />
             ))}
           </section>
         )}
@@ -63,29 +68,29 @@ export default function Procurement({ refreshKey, onChange, facility }) {
                   'Cost',
                 ]}
               >
-                {rows.map((r) => (
-                  <tr key={`${r.facility_id}-${r.medicine_id}`}>
+                {rows.map((order) => (
+                  <tr key={`${order.facility_id}-${order.medicine_id}`}>
                     <td>
-                      <Badge tone={r.urgency === 'URGENT' ? 'critical' : 'muted'}>{r.urgency}</Badge>
+                      <Badge tone={order.urgency === 'URGENT' ? 'critical' : 'muted'}>{order.urgency}</Badge>
                     </td>
-                    <td>{r.facility}</td>
-                    <td>{r.medicine}</td>
+                    <td>{order.facility}</td>
+                    <td>{order.medicine}</td>
                     <td>
-                      {num(r.position)}
+                      {num(order.position)}
                       <span className="sr-only">
                         {' '}
-                        (usable {r.usable_stock}, on order {r.on_order}, inbound {r.inbound_transfers}, outbound{' '}
-                        {r.outbound_transfers})
+                        (usable {order.usable_stock}, on order {order.on_order}, inbound {order.inbound_transfers},
+                        outbound {order.outbound_transfers})
                       </span>
                     </td>
-                    <td>{num(r.reorder_point)}</td>
+                    <td>{num(order.reorder_point)}</td>
                     <td>
-                      <strong>{num(r.quantity)}</strong>
+                      <strong>{num(order.quantity)}</strong>
                     </td>
-                    <td>{r.supplier}</td>
-                    <td>{r.expected_arrival}</td>
-                    <td>{pct(r.p_stockout_before_delivery)}</td>
-                    <td>{inr(r.cost)}</td>
+                    <td>{order.supplier}</td>
+                    <td>{order.expected_arrival}</td>
+                    <td>{pct(order.p_stockout_before_delivery)}</td>
+                    <td>{inr(order.cost)}</td>
                   </tr>
                 ))}
               </Table>
@@ -96,5 +101,3 @@ export default function Procurement({ refreshKey, onChange, facility }) {
     </>
   )
 }
-
-Procurement.propTypes = pagePropTypes

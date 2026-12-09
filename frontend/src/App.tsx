@@ -1,4 +1,6 @@
+import type { ComponentType } from 'react'
 import { useEffect, useRef, useState } from 'react'
+import type { LucideIcon } from 'lucide-react'
 import {
   Activity,
   ArrowRightLeft,
@@ -17,8 +19,16 @@ import Redistribution from './pages/Redistribution'
 import Procurement from './pages/Procurement'
 import Simulator from './pages/Simulator'
 import Decisions from './pages/Decisions'
+import type { MetaData, PageProps } from './types'
 
-const PAGES = [
+interface PageDef {
+  id: string
+  label: string
+  icon: LucideIcon
+  el: ComponentType<PageProps>
+}
+
+const PAGES: readonly [PageDef, ...PageDef[]] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, el: Overview },
   { id: 'risk', label: 'Risk & Expiry', icon: Activity, el: Risk },
   { id: 'redistribution', label: 'Redistribution', icon: ArrowRightLeft, el: Redistribution },
@@ -28,9 +38,9 @@ const PAGES = [
 ]
 
 /** Read the current page from the URL hash so pages are linkable and the back button works. */
-const pageFromHash = () => {
+const pageFromHash = (): string => {
   const id = window.location.hash.replace('#/', '')
-  return PAGES.some((p) => p.id === id) ? id : 'overview'
+  return PAGES.some((candidate) => candidate.id === id) ? id : 'overview'
 }
 
 export default function App() {
@@ -38,16 +48,20 @@ export default function App() {
   const [refreshKey, setRefreshKey] = useState(0)
   const [facility, setFacility] = useState('')
   const [notice, setNotice] = useState('')
-  const mainRef = useRef(null)
+  const mainRef = useRef<HTMLElement>(null)
   const firstRender = useRef(true)
-  const meta = useApi('/api/meta')
-  const current = PAGES.find((p) => p.id === page)
+  const meta = useApi<MetaData>('/api/meta')
+  const current = PAGES.find((candidate) => candidate.id === page) ?? PAGES[0]
   const Page = current.el
 
   useEffect(() => {
-    const onHash = () => setPage(pageFromHash())
+    const onHash = () => {
+      setPage(pageFromHash())
+    }
     window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
+    return () => {
+      window.removeEventListener('hashchange', onHash)
+    }
   }, [])
 
   // Announce the new page: update the document title and move focus to the main region.
@@ -61,16 +75,16 @@ export default function App() {
   }, [current])
 
   /** Called after any change (approve, reject, reset): refresh every page and keep a visible confirmation. */
-  const onChange = (message) => {
-    setRefreshKey((k) => k + 1)
-    if (typeof message === 'string' && message) setNotice(message)
+  const onChange = (message?: string) => {
+    setRefreshKey((key) => key + 1)
+    if (message) setNotice(message)
   }
 
-  const go = (id) => {
+  const go = (id: string) => {
     window.location.hash = `#/${id}`
     setPage(id)
   }
-  const facilities = (meta.data?.facilities || []).filter((f) => f.type !== 'WAREHOUSE')
+  const facilities = (meta.data?.facilities ?? []).filter((option) => option.type !== 'WAREHOUSE')
 
   return (
     <div className="app">
@@ -89,18 +103,18 @@ export default function App() {
         </div>
         <nav aria-label="Main">
           <ul>
-            {PAGES.map((p) => (
-              <li key={p.id}>
+            {PAGES.map((item) => (
+              <li key={item.id}>
                 <a
-                  href={`#/${p.id}`}
-                  className={page === p.id ? 'on' : ''}
-                  aria-current={page === p.id ? 'page' : undefined}
-                  onClick={(e) => {
-                    e.preventDefault()
-                    go(p.id)
+                  href={`#/${item.id}`}
+                  className={page === item.id ? 'on' : ''}
+                  aria-current={page === item.id ? 'page' : undefined}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    go(item.id)
                   }}
                 >
-                  <p.icon size={17} aria-hidden="true" /> {p.label}
+                  <item.icon size={17} aria-hidden="true" /> {item.label}
                 </a>
               </li>
             ))}
@@ -113,13 +127,15 @@ export default function App() {
           <select
             id="context-select"
             value={facility}
-            onChange={(e) => setFacility(e.target.value)}
+            onChange={(event) => {
+              setFacility(event.target.value)
+            }}
             aria-describedby="context-help"
           >
             <option value="">District supply officer (all facilities)</option>
-            {facilities.map((f) => (
-              <option key={f.code} value={f.code}>
-                In-charge, {f.name}
+            {facilities.map((option) => (
+              <option key={option.code} value={option.code}>
+                In-charge, {option.name}
               </option>
             ))}
           </select>
@@ -134,7 +150,14 @@ export default function App() {
           {notice && (
             <p className="notice">
               <CheckCircle2 size={16} aria-hidden="true" /> <span>{notice}</span>
-              <button type="button" className="icon-btn" onClick={() => setNotice('')} aria-label="Dismiss message">
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => {
+                  setNotice('')
+                }}
+                aria-label="Dismiss message"
+              >
                 <X size={14} aria-hidden="true" />
               </button>
             </p>

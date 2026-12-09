@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { api, inr, num, pct, riskLevel, riskWord, withContext } from '../api'
+import { jsonResponse } from './fixtures'
 
 describe('formatting helpers', () => {
   it('formats probabilities, rupees and numbers', () => {
@@ -27,24 +28,16 @@ describe('formatting helpers', () => {
 describe('api()', () => {
   it('returns JSON on success and throws the server message on failure', async () => {
     vi.spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ data: 1 }) })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 403,
-        statusText: 'Forbidden',
-        json: async () => ({ detail: 'Not yours' }),
-      })
+      .mockResolvedValueOnce(jsonResponse({ data: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Not yours' }, 403, 'Forbidden'))
     await expect(api('/api/x')).resolves.toEqual({ data: 1 })
     await expect(api('/api/x')).rejects.toThrow('403: Not yours')
   })
 
   it('never shows raw validation objects to users', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
-      ok: false,
-      status: 422,
-      statusText: 'Unprocessable',
-      json: async () => ({ detail: [{ loc: ['body'], msg: 'bad' }] }),
-    })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      jsonResponse({ detail: [{ loc: ['body'], msg: 'bad' }] }, 422, 'Unprocessable'),
+    )
     await expect(api('/api/x')).rejects.toThrow('422: The request was not valid.')
   })
 })

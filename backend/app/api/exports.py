@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 
+from ..engines.types import Record
+
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -15,7 +17,7 @@ def safe_cell(value: object) -> object:
     return value
 
 
-def to_csv(rows: list[dict], columns: list[tuple[str, str]]) -> str:
+def to_csv(rows: list[Record], columns: list[tuple[str, str]]) -> str:
     """Render rows as CSV. `columns` is a list of (key, header) pairs, which also fixes the column order."""
     buf = io.StringIO()
     writer = csv.writer(buf)

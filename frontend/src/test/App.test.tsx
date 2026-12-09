@@ -33,8 +33,10 @@ describe('App shell', () => {
     const select = await screen.findByLabelText(/Viewing as/)
     await screen.findByRole('option', { name: 'In-charge, CHC Kheda' })
     await userEvent.selectOptions(select, 'CHC-2')
-    await waitFor(() => expect(calls.some((c) => c.url === '/api/briefing?facility=CHC-2')).toBe(true))
-    expect(calls.some((c) => c.url === '/api/overview?facility=CHC-2')).toBe(true)
+    await waitFor(() => {
+      expect(calls.some((call) => call.url === '/api/briefing?facility=CHC-2')).toBe(true)
+    })
+    expect(calls.some((call) => call.url === '/api/overview?facility=CHC-2')).toBe(true)
   })
 
   it('renders the overview without accessibility violations', async () => {

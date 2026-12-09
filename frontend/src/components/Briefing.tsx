@@ -1,16 +1,21 @@
-import PropTypes from 'prop-types'
 import { ClipboardList, Eye } from 'lucide-react'
 import { inr, pct, useApi, withContext } from '../api'
+import type { BriefingData, PageProps, RecommendationType } from '../types'
 import { Card, DataState } from './ui'
 
-const TARGET = { TRANSFER: 'redistribution', EMERGENCY_PROCURE: 'procurement', EXPIRY_ACTION: 'risk' }
+/** The page where each kind of recommendation is acted on. */
+const TARGET: Record<RecommendationType, string> = {
+  TRANSFER: 'redistribution',
+  EMERGENCY_PROCURE: 'procurement',
+  EXPIRY_ACTION: 'risk',
+}
 
 /**
  * The assistant's daily briefing for the current role: one headline, the next actions in priority order,
  * and items to watch. Everything is computed by the backend from the latest pipeline run.
  */
-export default function Briefing({ facility, refreshKey, go }) {
-  const { loading, error, data, reload } = useApi(withContext('/api/briefing', facility), [refreshKey])
+export default function Briefing({ facility, refreshKey, go }: Pick<PageProps, 'facility' | 'refreshKey' | 'go'>) {
+  const { loading, error, data, reload } = useApi<BriefingData>(withContext('/api/briefing', facility), refreshKey)
   return (
     <Card title="Today's briefing" icon={ClipboardList} className="briefing">
       <DataState loading={loading} error={error} reload={reload}>
@@ -23,14 +28,16 @@ export default function Briefing({ facility, refreshKey, go }) {
                 <h3 className="h5">Your next actions</h3>
                 {data.actions.length ? (
                   <ol className="briefing-actions">
-                    {data.actions.map((a) => (
-                      <li key={a.rec_id}>
-                        <span>{a.text}</span>{' '}
+                    {data.actions.map((action) => (
+                      <li key={action.rec_id}>
+                        <span>{action.text}</span>{' '}
                         <button
                           type="button"
                           className="link-btn"
-                          onClick={() => go(TARGET[a.type] || 'decisions')}
-                          aria-label={`Open: ${a.title}`}
+                          onClick={() => {
+                            go(TARGET[action.type])
+                          }}
+                          aria-label={`Open: ${action.title}`}
                         >
                           Open
                         </button>
@@ -47,9 +54,9 @@ export default function Briefing({ facility, refreshKey, go }) {
                 </h3>
                 {data.watch_list.length ? (
                   <ul className="briefing-watch">
-                    {data.watch_list.map((w) => (
-                      <li key={`${w.facility}-${w.medicine}`}>
-                        {w.medicine} at {w.facility}: {pct(w.p_stockout_14)}
+                    {data.watch_list.map((item) => (
+                      <li key={`${item.facility}-${item.medicine}`}>
+                        {item.medicine} at {item.facility}: {pct(item.p_stockout_14)}
                       </li>
                     ))}
                   </ul>
@@ -67,10 +74,4 @@ export default function Briefing({ facility, refreshKey, go }) {
       </DataState>
     </Card>
   )
-}
-
-Briefing.propTypes = {
-  facility: PropTypes.string.isRequired,
-  refreshKey: PropTypes.number.isRequired,
-  go: PropTypes.func.isRequired,
 }
